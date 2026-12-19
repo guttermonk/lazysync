@@ -167,24 +167,105 @@ fn supports_mlsd(client: &mut FtpFs) -> bool {
 /// cannot read. None of those is worth failing a listing over when `LIST`
 /// still works, so they are not errors.
 pub(super) fn list_mlsd(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
+    // Every `None` below is logged, because this is a silent fallback: when
+    // it happens the listing still arrives, just without the dotfiles, and
+    // "the file I can see in FileZilla is missing" is not a symptom that
+    // points at the command that was sent.
     let remote = path.to_str()?;
-    let lines = client.stream()?.mlsd(Some(remote)).ok()?;
+
+    let Some(stream) = client.stream() else {
+        tracing::debug!("MLSD of {remote} skipped: the control connection is busy");
+        return None;
+    };
+
+    let lines = match stream.mlsd(Some(remote)) {
+        Ok(lines) => lines,
+        Err(e) => {
+            tracing::debug!("MLSD of {remote} refused ({e}); falling back to LIST");
+            return None;
+        }
+    };
 
     let mut files = Vec::with_capacity(lines.len());
     for line in lines {
-        let entry = ListParser::parse_mlsd(&line).ok()?;
-
         // `.` and `..` are facts about the directory, not things in it.
-        // `MLSD` names them as `cdir` and `pdir` types, but servers vary, so
-        // the name is what gets checked.
-        if matches!(entry.name(), "." | "..") {
+        //
+        // Read off the raw line rather than from a parsed entry, because the
+        // `..` line is one of the lines most likely not to parse: a parent
+        // directory is often sticky, and `UNIX.mode=01755` is five digits.
+        // Discarding it after parsing meant failing on a line whose only
+        // destination was the bin.
+        if matches!(mlsd_name(&line), "." | "..") {
             continue;
         }
+
+        // A line this cannot read fails the whole listing rather than being
+        // dropped: one skipped line is one file silently missing, which is
+        // the bug this function exists to fix.
+        let Some(entry) = parse_mlsd_line(&line) else {
+            tracing::debug!("MLSD of {remote} gave a line this cannot read: {line:?}");
+            return None;
+        };
 
         files.push(convert_listed(path.join(entry.name()), &entry));
     }
 
+    tracing::debug!("MLSD of {remote} listed {} entries", files.len());
     Some(files)
+}
+
+/// The name an `MLSD` line ends with, without parsing the facts in front of
+/// it.
+///
+/// RFC 3659 puts a single space between the fact string and the pathname, and
+/// the facts themselves contain no spaces, so the first `"; "` is the
+/// boundary. A name containing one is still returned whole, since everything
+/// after that first separator is the name.
+fn mlsd_name(line: &str) -> &str {
+    line.split_once("; ").map_or("", |(_, name)| name)
+}
+
+/// Parse one `MLSD` line, surviving a mode suppaftp will not take.
+///
+/// suppaftp rejects a five-digit `UNIX.mode` outright -- the whole line, not
+/// the fact. `01755` on a sticky directory and `02775` on a setgid one are
+/// both entirely ordinary, and on shared hosting the latter is the norm for
+/// anything group-writable. Since one unreadable line sends the whole
+/// directory back to `LIST`, a single setgid folder was enough to make every
+/// dotfile in it vanish again.
+///
+/// The mode is optional in `MLSD` and lazysync only displays it, so dropping
+/// that one fact and re-parsing keeps the entry, its name, its size and its
+/// timestamp. Losing the permission bits of one row is a far smaller lie than
+/// losing every dotfile in the directory.
+fn parse_mlsd_line(line: &str) -> Option<ListedFile> {
+    if let Ok(entry) = ListParser::parse_mlsd(line) {
+        return Some(entry);
+    }
+
+    let without_mode = strip_fact(line, "unix.mode");
+    let entry = ListParser::parse_mlsd(&without_mode).ok()?;
+    tracing::debug!("dropped an unreadable mode from {:?}", mlsd_name(line));
+    Some(entry)
+}
+
+/// One `MLSD` line with a single fact removed, by case-insensitive name.
+fn strip_fact(line: &str, fact: &str) -> String {
+    let Some((facts, name)) = line.split_once("; ") else {
+        return line.to_owned();
+    };
+
+    let kept: String = facts
+        .split_terminator(';')
+        .filter(|entry| {
+            !entry
+                .split_once('=')
+                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(fact))
+        })
+        .map(|entry| format!("{entry};"))
+        .collect();
+
+    format!("{kept} {name}")
 }
 
 /// Stat one path with `MLST`, or `None` to fall back to the ordinary stat.
@@ -286,6 +367,72 @@ fn connect(client: &mut FtpFs, target: &Target) -> Result<(), VfsError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The line that cost a real server every one of its dotfiles.
+    ///
+    /// `..` on the reporting user's host is sticky, so its `MLSD` line
+    /// carries `UNIX.mode=01755` -- five digits, which suppaftp rejects. The
+    /// entry was being parsed and *then* discarded for being `..`, so a line
+    /// headed for the bin took the whole listing down with it, back to
+    /// `LIST`, which hides dotfiles. The name has to be read first.
+    #[test]
+    fn a_sticky_parent_entry_is_skipped_before_it_can_fail_to_parse() {
+        let line = "modify=20261022212106;perm=fle;type=pdir;unique=FD11U4DE0D36;UNIX.group=2481;\
+                    UNIX.groupname=deltagear;UNIX.mode=01755;UNIX.owner=0;UNIX.ownername=iamroot; ..";
+
+        assert_eq!(mlsd_name(line), "..");
+        assert!(
+            ListParser::parse_mlsd(line).is_err(),
+            "this is the line suppaftp cannot read; if that changes, the skip is still right \
+             but this test is no longer pinning what it was written for"
+        );
+    }
+
+    /// And a *real* entry with such a mode keeps its place in the listing.
+    ///
+    /// Group-writable directories on shared hosting are setgid as a matter of
+    /// course, so without this one `uploads/` would send the whole directory
+    /// back to `LIST` and hide every dotfile beside it.
+    #[test]
+    fn a_setgid_directory_survives_without_its_mode() {
+        let line = "modify=20261022212106;perm=fle;type=dir;unique=X;UNIX.mode=02775;\
+                    UNIX.owner=0; uploads";
+
+        let entry = parse_mlsd_line(line).expect("the entry has to survive its own mode");
+        assert_eq!(entry.name(), "uploads");
+        assert!(entry.is_directory());
+    }
+
+    #[test]
+    fn an_ordinary_line_is_parsed_whole() {
+        let line = "modify=20260409120049;perm=adfrw;size=4580;type=file;unique=Y;\
+                    UNIX.mode=0664;UNIX.owner=2481; .htaccess";
+
+        let entry = parse_mlsd_line(line).expect("parse");
+        assert_eq!(entry.name(), ".htaccess");
+        assert_eq!(entry.size(), 4580);
+        assert!(!entry.is_directory());
+    }
+
+    /// Only the named fact goes; everything the entry is built from stays.
+    #[test]
+    fn stripping_a_fact_leaves_the_rest_of_the_line() {
+        let line = "modify=20261022212106;size=12;type=file;UNIX.mode=02775; notes.txt";
+        let stripped = strip_fact(line, "unix.mode");
+
+        assert!(!stripped.contains("mode"), "{stripped}");
+        assert!(stripped.contains("modify=20261022212106"), "{stripped}");
+        assert!(stripped.contains("size=12"), "{stripped}");
+        assert!(stripped.ends_with(" notes.txt"), "{stripped}");
+    }
+
+    #[test]
+    fn a_name_containing_the_separator_survives_being_read() {
+        assert_eq!(
+            mlsd_name("type=file;size=1; odd; name.txt"),
+            "odd; name.txt"
+        );
+    }
 
     #[test]
     fn a_non_ftp_protocol_is_refused() {

@@ -656,6 +656,46 @@ fn mlsd_reports_the_exact_second() {
     );
 }
 
+/// A setgid directory must not take the listing down with it.
+///
+/// suppaftp refuses a five-digit `UNIX.mode` -- the whole line, not the fact
+/// -- and `MLSD` falling back on one bad line means falling back to `LIST`,
+/// which hides dotfiles. So on the server this was reported from, where `..`
+/// is sticky and group-writable directories are setgid, the dotfiles stayed
+/// invisible even with `MLSD` being sent. One row's permission bits are worth
+/// losing; a directory's dotfiles are not.
+#[test]
+fn a_setgid_directory_does_not_hide_the_dotfiles_beside_it() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let server = server!();
+
+    std::fs::write(server.root.join(".htaccess"), b"deny from all").unwrap();
+    let uploads = server.root.join("uploads");
+    std::fs::create_dir_all(&uploads).unwrap();
+    // 02775: setgid, which is what a shared host sets on anything a group
+    // writes to. Skipped rather than failed where the filesystem will not
+    // keep the bit, which some will not.
+    std::fs::set_permissions(&uploads, std::fs::Permissions::from_mode(0o2775)).unwrap();
+    if std::fs::metadata(&uploads).unwrap().permissions().mode() & 0o2000 == 0 {
+        eprintln!("skipping: the filesystem dropped the setgid bit");
+        return;
+    }
+
+    let mut fs = server.open();
+    let entries = fs.list(&server.remote("")).expect("list");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+
+    assert!(
+        names.contains(&".htaccess"),
+        "a setgid directory beside it must not cost the dotfile its place: {names:?}"
+    );
+    assert!(
+        names.contains(&"uploads"),
+        "and the directory itself is still listed, minus only its mode bits: {names:?}"
+    );
+}
+
 /// An FTPS server whose certificate is signed by nobody must be **refused**.
 ///
 /// There is deliberately no accept-invalid-certs option, so this is the whole
