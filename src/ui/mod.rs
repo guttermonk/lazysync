@@ -18,10 +18,11 @@ mod progress;
 mod prompt;
 mod question;
 mod status;
+pub mod text_input;
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::Style,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph},
     Frame,
@@ -30,7 +31,7 @@ use ratatui::{
 pub use hit::{HitMap, Target};
 
 use crate::{
-    app::{App, Overlay, Screen},
+    app::{App, Overlay, Prompt, Screen},
     config::Palette,
 };
 
@@ -116,8 +117,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             if p.kind.is_secret() {
                 prompt::draw(frame, app, p);
             } else {
-                let text = format!("{}{}", p.kind.label(), p.input);
-                draw_prompt_line(frame, app, status_line, &text);
+                draw_prompt_line(frame, app, status_line, p);
             }
         }
         Overlay::Question(q) => question::draw(frame, app, q, &mut hits),
@@ -165,17 +165,38 @@ fn dim_behind(frame: &mut Frame<'_>, palette: Palette) {
 /// treatment is right for a prompt you read *against* what is behind it, and
 /// wrong for one that has stopped the application to ask. That one is
 /// [`prompt::draw`].
-fn draw_prompt_line(frame: &mut Frame<'_>, app: &App, area: Rect, text: &str) {
+fn draw_prompt_line(frame: &mut Frame<'_>, app: &App, area: Rect, prompt: &Prompt) {
     frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            // A trailing block stands in for a cursor; the real cursor stays
-            // hidden so it cannot end up parked somewhere misleading.
-            format!("{text}\u{2588}"),
-            Style::default().fg(app.palette.fg),
-        ))),
-        area,
-    );
+
+    let style = Style::default().fg(app.palette.fg);
+    let text = prompt.input.as_str();
+    let caret = prompt.input.caret_col();
+
+    // The block stands in for a cursor and sits *at* the caret rather than
+    // after the text, which is the whole point of the caret existing: the
+    // real terminal cursor stays hidden so it cannot be parked somewhere
+    // misleading. At the end of the line there is no character to invert,
+    // so the block is drawn on its own there.
+    let mut spans = vec![
+        Span::styled(prompt.kind.label(), style),
+        Span::styled(text.chars().take(caret).collect::<String>(), style),
+    ];
+
+    match text.chars().nth(caret) {
+        Some(under) => {
+            spans.push(Span::styled(
+                under.to_string(),
+                style.add_modifier(Modifier::REVERSED),
+            ));
+            spans.push(Span::styled(
+                text.chars().skip(caret + 1).collect::<String>(),
+                style,
+            ));
+        }
+        None => spans.push(Span::styled("\u{2588}", style)),
+    }
+
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// A box of at most `width` x `height`, centred in `area`.

@@ -485,6 +485,8 @@ keyring on your behalf.
 In that form every printable key is literal text, so the arrows carry the
 editing: Left and Right move the caret on a text field and change the value on
 a choice field, with Home, End, Delete and Backspace doing the obvious thing.
+The same keys edit the one-line prompts — rename, new file, new directory,
+chmod, search — and the password window.
 
 **An idle session is kept alive**, and put back if it drops anyway:
 

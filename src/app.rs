@@ -37,7 +37,7 @@ use crate::{
         transfer::{Settings as TransferSettings, State as TransferState, Transfer},
         watch,
     },
-    ui::{confirm, form::ConnectionForm, hint, HitMap, Target},
+    ui::{confirm, form::ConnectionForm, hint, text_input::TextInput, HitMap, Target},
     vfs::{ftp, hostkey::HostKey, rclone, ssh, Entry, LocalFs, Vfs, VfsError, WriteMetadata},
 };
 
@@ -82,7 +82,10 @@ impl Overlay {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub kind: PromptKind,
-    pub input: String,
+    /// Editable, caret and all -- the same type the connection form's fields
+    /// use. A prompt is where you retype a filename you nearly had right, so
+    /// an append-only box is at its most annoying here.
+    pub input: TextInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -731,29 +734,9 @@ impl App {
     /// A printable character typed in a text-input mode.
     pub fn handle_text(&mut self, ch: char) {
         // A prompt is in front of the form, so it gets the character first.
-        if let Overlay::Prompt(prompt) = &mut self.overlay {
-            prompt.input.push(ch);
-
-            // Search and filtering are incremental: every character moves the
-            // cursor, so you can see what you are typing towards. A password
-            // obviously is not.
-            match prompt.kind.clone() {
-                PromptKind::Search => {
-                    let query = prompt.input.clone();
-                    self.search(&query, true, false);
-                }
-                PromptKind::FilterBookmarks => {
-                    self.bookmark_filter = prompt.input.clone();
-                    self.clamp_bookmark_cursor();
-                }
-                // A name, a mode and a password are all typed in full before
-                // they mean anything.
-                PromptKind::Password { .. }
-                | PromptKind::NewFile
-                | PromptKind::NewDir
-                | PromptKind::Rename { .. }
-                | PromptKind::Chmod { .. } => {}
-            }
+        if self.overlay_is_prompt() {
+            self.edit_prompt(|input| input.insert(ch));
+            self.prompt_text_changed();
             return;
         }
 
@@ -764,33 +747,70 @@ impl App {
 
     /// Backspace in a text-input mode.
     pub fn handle_backspace(&mut self) {
-        if let Overlay::Prompt(prompt) = &mut self.overlay {
-            prompt.input.pop();
-
-            match prompt.kind.clone() {
-                PromptKind::Search => {
-                    let query = prompt.input.clone();
-                    if !query.is_empty() {
-                        self.search(&query, true, false);
-                    }
-                }
-                PromptKind::FilterBookmarks => {
-                    self.bookmark_filter = prompt.input.clone();
-                    self.clamp_bookmark_cursor();
-                }
-                // A name, a mode and a password are all typed in full before
-                // they mean anything.
-                PromptKind::Password { .. }
-                | PromptKind::NewFile
-                | PromptKind::NewDir
-                | PromptKind::Rename { .. }
-                | PromptKind::Chmod { .. } => {}
-            }
+        if self.overlay_is_prompt() {
+            self.edit_prompt(TextInput::backspace);
+            self.prompt_text_changed();
             return;
         }
 
         if let Some(form) = &mut self.form {
             form.backspace();
+        }
+    }
+
+    fn overlay_is_prompt(&self) -> bool {
+        matches!(self.overlay, Overlay::Prompt(_))
+    }
+
+    /// Apply an edit to whatever the prompt is holding.
+    ///
+    /// Takes the operation rather than inlining five near-identical `if let`
+    /// chains, and does *not* react to the result: moving the caret changes
+    /// nothing a search needs to hear about, so the two are separate calls
+    /// and only the edits that alter the text make the second one.
+    fn edit_prompt(&mut self, edit: impl FnOnce(&mut TextInput)) {
+        if let Overlay::Prompt(prompt) = &mut self.overlay {
+            edit(&mut prompt.input);
+        }
+    }
+
+    /// React to the prompt's text having changed.
+    ///
+    /// Search and filtering are incremental: every edit moves the cursor, so
+    /// you can see what you are typing towards. A password obviously is not.
+    ///
+    /// One function for every kind of edit, because the reaction must not
+    /// depend on which key caused it -- deleting forward changes the query
+    /// exactly as much as backspacing does, and only one of those used to be
+    /// wired up.
+    fn prompt_text_changed(&mut self) {
+        let Overlay::Prompt(prompt) = &self.overlay else {
+            return;
+        };
+
+        // The text is read inside the arms that need it, so a password is
+        // never copied out of the prompt on its way through here.
+        match prompt.kind.clone() {
+            PromptKind::Search => {
+                let query = prompt.input.as_str().to_owned();
+                // An empty query is the box being cleared, not a search for
+                // nothing: jumping the cursor on it would be a result for a
+                // string nobody typed.
+                if !query.is_empty() {
+                    self.search(&query, true, false);
+                }
+            }
+            PromptKind::FilterBookmarks => {
+                self.bookmark_filter = prompt.input.as_str().to_owned();
+                self.clamp_bookmark_cursor();
+            }
+            // A name, a mode and a password are all typed in full before
+            // they mean anything.
+            PromptKind::Password { .. }
+            | PromptKind::NewFile
+            | PromptKind::NewDir
+            | PromptKind::Rename { .. }
+            | PromptKind::Chmod { .. } => {}
         }
     }
 
@@ -1035,7 +1055,7 @@ impl App {
             Action::Search => {
                 self.overlay = Overlay::Prompt(Prompt {
                     kind: PromptKind::FilterBookmarks,
-                    input: self.bookmark_filter.clone(),
+                    input: TextInput::new(self.bookmark_filter.clone()),
                 });
             }
 
@@ -1201,7 +1221,7 @@ impl App {
                 kind: PromptKind::Password {
                     bookmark: bookmark.name.clone(),
                 },
-                input: String::new(),
+                input: TextInput::default(),
             });
             return;
         }
@@ -1621,7 +1641,7 @@ impl App {
             Action::Search => {
                 self.overlay = Overlay::Prompt(Prompt {
                     kind: PromptKind::Search,
-                    input: String::new(),
+                    input: TextInput::default(),
                 });
             }
             Action::SearchNext => self.repeat_search(true),
@@ -1665,11 +1685,31 @@ impl App {
             return;
         };
         let kind = prompt.kind.clone();
-        let input = prompt.input.clone();
 
         match action {
+            // The caret, on the same keys as the connection form and for the
+            // same reason: every printable key in a prompt is literal text,
+            // so the arrows are the only ones there are to spend.
+            Action::PrevChoice => self.edit_prompt(TextInput::left),
+            Action::NextChoice => self.edit_prompt(TextInput::right),
+            Action::LineStart => self.edit_prompt(TextInput::start),
+            Action::LineEnd => self.edit_prompt(TextInput::end),
+            Action::DeleteForward => {
+                self.edit_prompt(TextInput::delete);
+                // Unlike the four above, this one changed the text, and an
+                // incremental search has to follow it.
+                self.prompt_text_changed();
+            }
+
             Action::Submit => {
-                self.overlay = Overlay::None;
+                // Moved out rather than cloned: a password that was copied
+                // here would outlive the keystroke in a second allocation
+                // nothing zeroes.
+                let Overlay::Prompt(prompt) = std::mem::replace(&mut self.overlay, Overlay::None)
+                else {
+                    return;
+                };
+                let input = prompt.input.into_string();
 
                 match kind {
                     PromptKind::Search => {
@@ -3131,9 +3171,12 @@ impl App {
 
     // ── File operations ──────────────────────────────────────────────────
 
-    /// Open a text prompt, pre-filled with `input`.
+    /// Open a text prompt, pre-filled with `input` and the caret at its end.
     fn ask_name(&mut self, kind: PromptKind, input: String) {
-        self.overlay = Overlay::Prompt(Prompt { kind, input });
+        self.overlay = Overlay::Prompt(Prompt {
+            kind,
+            input: TextInput::new(input),
+        });
     }
 
     fn begin_rename(&mut self) {

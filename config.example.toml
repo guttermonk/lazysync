@@ -430,6 +430,20 @@ cursor = "fill"
 #     ["Submit",        "enter"],
 # ]
 
+# The one-line prompts -- rename, new file, new directory, chmod, search --
+# and the password window. Thin for the same reason as the form: what you type
+# is a filename or a secret, so the only keys free to be bound are the ones
+# that cannot be part of one. Left and Right move the caret here; there are no
+# choices to cycle.
+[keys.prompt]
+# extra = [
+#     ["PrevChoice",    "left"],
+#     ["NextChoice",    "right"],
+#     ["LineStart",     "home"],
+#     ["LineEnd",       "end"],
+#     ["DeleteForward", "delete"],
+# ]
+
 # The transfer progress screen.
 [keys.queue]
 # extra = [

@@ -71,8 +71,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, prompt: &Prompt) {
     let subject = prompt.kind.subject().unwrap_or_default();
     // The secret's *length* is all this needs, and all it is given. Nothing
     // below copies `prompt.input`, so the plaintext never gets a second
-    // lifetime in a render buffer that outlives the keystroke.
-    let typed = prompt.input.chars().count();
+    // lifetime in a render buffer that outlives the keystroke -- which is why
+    // the two numbers taken from it are a count and a column, not its text.
+    let typed = prompt.input.char_count();
+    let caret = prompt.input.caret_col().min(typed);
 
     let content = MIN_CONTENT
         .max(subject.chars().count())
@@ -84,11 +86,21 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, prompt: &Prompt) {
 
     // Measured against the width the window actually got, which a narrow
     // terminal or a long password can make smaller than the one asked for.
-    // The tail is kept rather than the head: the cursor is the part that has
-    // to stay on screen, and one `*` is indistinguishable from another.
-    let room = (area.width as usize).saturating_sub(CHROME);
-    let shown = typed.min(room.saturating_sub(1));
-    let masked = format!("{}{CURSOR}", MASK.to_string().repeat(shown));
+    // What is kept is whatever window holds the cursor: that is the part that
+    // has to stay on screen, and one `*` is indistinguishable from another.
+    // It used to be the tail, which was the same thing while the cursor could
+    // only ever be at the end.
+    let room = (area.width as usize).saturating_sub(CHROME).max(1);
+    let total = typed + 1;
+    let end = if total <= room {
+        total
+    } else {
+        (caret + 1).max(room).min(total)
+    };
+
+    let masked: String = (end.saturating_sub(room)..end)
+        .map(|column| if column == caret { CURSOR } else { MASK })
+        .collect();
 
     let mut lines = vec![Line::from("")];
     if !subject.is_empty() {

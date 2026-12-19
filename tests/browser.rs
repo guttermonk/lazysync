@@ -403,7 +403,7 @@ fn keys_that_are_commands_in_the_browser_are_text_in_a_prompt() {
         "S must not toggle while a prompt is open"
     );
     match &h.app.overlay {
-        Overlay::Prompt(prompt) => assert_eq!(prompt.input, "qS"),
+        Overlay::Prompt(prompt) => assert_eq!(prompt.input.as_str(), "qS"),
         other => panic!("expected the prompt to still be open, got {other:?}"),
     }
 }
@@ -756,7 +756,7 @@ fn r_renames_the_selected_entry() {
 
     // The prompt opens pre-filled with the current name.
     match &h.app.overlay {
-        Overlay::Prompt(p) => assert_eq!(p.input, "README.md"),
+        Overlay::Prompt(p) => assert_eq!(p.input.as_str(), "README.md"),
         other => panic!("expected a prompt, got {other:?}"),
     }
 
@@ -766,6 +766,49 @@ fn r_renames_the_selected_entry() {
     assert!(!dir.path().join("left/README.md").exists());
     assert!(dir.path().join("left/GUIDE.md").is_file());
     assert_eq!(h.app.focused().selected().unwrap().name, "GUIDE.md");
+}
+
+/// The prompt is where you fix a name you nearly had right, so editing it
+/// has to mean more than backspacing from the end. Here: open the rename
+/// prompt on `README.md`, walk the caret back over `.md`, and insert.
+#[test]
+fn the_rename_prompt_takes_an_edit_in_the_middle() {
+    let dir = trees();
+    let mut h = Harness::new(&dir, Config::default());
+
+    h.select("README.md");
+    h.press("r");
+
+    for _ in 0..3 {
+        h.key(ModifiedKey::plain(Key::Left));
+    }
+    type_and_submit(&mut h, "-v2");
+
+    assert!(dir.path().join("left/README-v2.md").is_file());
+    assert!(!dir.path().join("left/README.md").exists());
+}
+
+/// Home, End and Delete come with the caret, and Delete has to take the
+/// character the caret is on rather than the one behind it.
+#[test]
+fn home_end_and_delete_work_in_a_prompt() {
+    let dir = trees();
+    let mut h = Harness::new(&dir, Config::default());
+
+    h.select("README.md");
+    h.press("r");
+
+    h.key(ModifiedKey::plain(Key::Home));
+    h.key(ModifiedKey::plain(Key::Delete));
+    match &h.app.overlay {
+        Overlay::Prompt(p) => assert_eq!(p.input.as_str(), "EADME.md"),
+        other => panic!("expected a prompt, got {other:?}"),
+    }
+
+    h.key(ModifiedKey::plain(Key::End));
+    type_and_submit(&mut h, "x");
+
+    assert!(dir.path().join("left/EADME.mdx").is_file());
 }
 
 /// POSIX rename replaces silently. A file manager that loses a file because
@@ -923,7 +966,9 @@ fn p_changes_the_permission_bits() {
 
     // Pre-filled with what it has now, so the usual edit is one digit.
     match &h.app.overlay {
-        Overlay::Prompt(p) => assert_eq!(p.input.len(), 3, "pre-filled octal: {:?}", p.input),
+        Overlay::Prompt(p) => {
+            assert_eq!(p.input.as_str().len(), 3, "pre-filled octal: {:?}", p.input)
+        }
         other => panic!("expected a prompt, got {other:?}"),
     }
 

@@ -222,7 +222,7 @@ fn draw_footer(
 #[cfg(test)]
 mod tests {
     use super::{
-        super::form::{FieldId, TextInput},
+        super::{form::FieldId, text_input::TextInput},
         *,
     };
 

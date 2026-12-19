@@ -363,7 +363,7 @@ mod tests {
                 kind: PromptKind::Password {
                     bookmark: "sandbox".into(),
                 },
-                input: String::new(),
+                input: crate::ui::text_input::TextInput::default(),
             }));
 
             assert_eq!(buffer[(0, 0)].fg, app.palette.dim);

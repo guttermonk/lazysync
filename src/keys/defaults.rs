@@ -309,7 +309,16 @@ fn form() -> Keymap {
 }
 
 fn prompt() -> Keymap {
+    // As thin as the form's map, and for the same reason: what you type here
+    // is a filename or a password, so every printable key is literal. The
+    // caret keys are the arrows, Home, End and Delete -- the ones that cannot
+    // be part of a name.
     Keymap(vec![
+        (Action::PrevChoice, n(Key::Left)),
+        (Action::NextChoice, n(Key::Right)),
+        (Action::LineStart, n(Key::Home)),
+        (Action::LineEnd, n(Key::End)),
+        (Action::DeleteForward, n(Key::Delete)),
         (Action::Submit, n(Key::Enter)),
         (Action::Cancel, n(Key::Esc)),
         (Action::Cancel, ctrl('c')),
