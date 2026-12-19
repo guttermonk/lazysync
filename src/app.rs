@@ -38,7 +38,7 @@ use crate::{
         watch,
     },
     ui::{confirm, form::ConnectionForm, hint, HitMap, Target},
-    vfs::{ftp, hostkey::HostKey, rclone, ssh, Entry, LocalFs, Vfs, WriteMetadata},
+    vfs::{ftp, hostkey::HostKey, rclone, ssh, Entry, LocalFs, Vfs, VfsError, WriteMetadata},
 };
 
 /// What is on top of the browser, if anything.
@@ -278,6 +278,10 @@ pub enum Pending {
     GhostAt { pane: usize, path: PathBuf },
     /// Delete a saved connection, and forget any stored password with it.
     DeleteBookmark { name: String },
+    /// Drop the keyring entry for this connection and open it again, which
+    /// now has to ask. Answered by the user, never taken on their behalf:
+    /// see the question in [`App::finish_open`].
+    ForgetPassword { name: String },
     /// Record the pending host key, then carry on opening the connection.
     TrustHostKey,
     /// Apply the plan under review, after a second confirmation.
@@ -1238,6 +1242,28 @@ impl App {
                 self.connecting = None;
                 self.host_key = None;
                 self.status = format!("could not connect: {e}");
+
+                // A refused password that came out of the keyring is a dead
+                // end otherwise: nothing in the UI reaches that entry, so
+                // every retry sends the same wrong secret and gets the same
+                // answer. Asking first rather than clearing it on the spot --
+                // a server that is misconfigured for an afternoon, or an
+                // account locked for too many attempts, also answers "no",
+                // and throwing away a password that was right would turn a
+                // temporary failure into a lost credential.
+                if offer_to_forget(&e, secrets::get(&bookmark.name).is_some()) {
+                    self.overlay = Overlay::Question(Question::new(
+                        format!(
+                            "The saved password for {} was refused. Forget it and be asked for a \
+                             new one?",
+                            bookmark.name
+                        ),
+                        Pending::ForgetPassword {
+                            name: bookmark.name.clone(),
+                        },
+                        Pending::Nothing,
+                    ));
+                }
             }
         }
     }
@@ -2813,6 +2839,27 @@ impl App {
                 }
             }
 
+            Pending::ForgetPassword { name } => {
+                if let Err(e) = secrets::forget(&name) {
+                    // The reopen is still worth doing: the entry may already
+                    // be gone, and either way the prompt is what the user
+                    // asked for.
+                    tracing::debug!("could not forget the password for {name}: {e}");
+                }
+
+                match self.store.get(&name).cloned() {
+                    Some(bookmark) => {
+                        self.status = format!("forgot the saved password for {name}");
+                        // Straight to the secret step, not `begin_open`: the
+                        // host key was already checked on the attempt that
+                        // just failed, and asking about it again would be a
+                        // second dialog for a question already answered.
+                        self.collect_secret_and_open(&bookmark);
+                    }
+                    None => self.status = format!("{name} is no longer in the list"),
+                }
+            }
+
             Pending::ApplyPlan => self.apply_plan(),
 
             Pending::LeaveConnection => self.close_connection(),
@@ -4220,6 +4267,17 @@ fn fetch_for_edit(
     Ok((scratch, local))
 }
 
+/// Whether a failed connection should offer to forget the saved password.
+///
+/// Only for a refused credential, and only when there is something saved to
+/// forget. A timeout, a refused connection or a rejected certificate says
+/// nothing about whether the password is right, and offering to throw it away
+/// on any of those invites the user to delete a working credential while
+/// chasing an unrelated failure.
+const fn offer_to_forget(error: &VfsError, stored: bool) -> bool {
+    stored && matches!(error, VfsError::AuthFailed(_))
+}
+
 /// Whether opening a connection has to stop and ask for a password.
 ///
 /// The question is whether one is *in hand*, not whether `remember_password`
@@ -4349,6 +4407,47 @@ mod tests {
             for auth in [AuthMethod::Agent, AuthMethod::Key] {
                 assert!(!must_ask_for_password(auth, false));
                 assert!(!must_ask_for_password(auth, true));
+            }
+        }
+
+        /// The dead end this closes: a saved password the server refuses is
+        /// unreachable from the UI, so every retry resends it.
+        #[test]
+        fn a_refused_saved_password_is_offered_up_for_forgetting() {
+            let refused = VfsError::AuthFailed("530 Login incorrect".into());
+            assert!(offer_to_forget(&refused, true));
+        }
+
+        /// With nothing saved, the password came from the prompt, and the
+        /// prompt is already the way to try another one.
+        #[test]
+        fn nothing_saved_means_nothing_to_offer() {
+            let refused = VfsError::AuthFailed("530 Login incorrect".into());
+            assert!(!offer_to_forget(&refused, false));
+        }
+
+        /// And no other failure may lead to that question. A timeout or a
+        /// rejected certificate says nothing about the password, and a user
+        /// who answers yes while chasing one of those has thrown away a
+        /// credential that was working.
+        #[test]
+        fn only_a_refused_credential_puts_the_password_in_question() {
+            for error in [
+                VfsError::NotConnected,
+                VfsError::HostKey("changed".into()),
+                VfsError::Protocol {
+                    context: "connecting to box:21".into(),
+                    message: "certificate verification failed".into(),
+                },
+                VfsError::Io {
+                    context: "connecting".into(),
+                    source: std::io::Error::other("timed out"),
+                },
+            ] {
+                assert!(
+                    !offer_to_forget(&error, true),
+                    "a saved password must survive {error:?}"
+                );
             }
         }
     }

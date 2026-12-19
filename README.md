@@ -476,7 +476,11 @@ Saved connections live in `bookmarks.toml` and store everything except the
 password — including the local working directory and a sync profile reference.
 Opening one shows its *name* and, only if needed, a password prompt; host,
 port, username and key path appear solely in the add/edit form. A password can
-be kept in the OS keyring per connection, opt-in via `Remember password`.
+be kept in the OS keyring per connection, opt-in via `Remember password`. It
+is saved only once a connection has actually worked, so the first open after
+ticking the box still asks — and if a saved password is later refused,
+lazysync asks whether to forget it and prompt again rather than clearing the
+keyring on your behalf.
 
 In that form every printable key is literal text, so the arrows carry the
 editing: Left and Right move the caret on a text field and change the value on
