@@ -23,6 +23,7 @@ pub mod local;
 pub mod rclone;
 pub mod remote;
 pub mod ssh;
+pub mod sshconfig;
 
 use std::{
     io::{Read, Write},

@@ -21,7 +21,10 @@ use remotefs_ssh::{ScpFs, SftpFs, SshAgentIdentity, SshKeyStorage, SshOpts};
 use super::{remote::RemoteAdapter, VfsError};
 use crate::{
     connection::{AuthMethod, Protocol, Secret, Target, CONNECT_TIMEOUT},
-    vfs::hostkey::{self, HostKey, Verdict},
+    vfs::{
+        hostkey::{self, HostKey, Verdict},
+        sshconfig::{self, Resolved},
+    },
 };
 
 /// What the host key check found.
@@ -66,13 +69,15 @@ pub fn precheck(target: &Target) -> Result<Precheck, VfsError> {
         )));
     }
 
-    let (verdict, key) = hostkey::verify(
-        &target.host,
-        target.port_or_default(),
-        CONNECT_TIMEOUT,
-        None,
-    )
-    .map_err(|e| VfsError::HostKey(e.to_string()))?;
+    // Resolved first, so the key that gets checked is the key of the machine
+    // that will actually be dialled. For a bookmark naming a `Host` alias with
+    // a `HostName` of its own, the two are different servers, and verifying
+    // the alias would mean approving one host key and then connecting to
+    // something else entirely.
+    let (host, port) = endpoint(target, &config_for(target));
+
+    let (verdict, key) = hostkey::verify(&host, port, CONNECT_TIMEOUT, None)
+        .map_err(|e| VfsError::HostKey(e.to_string()))?;
 
     Ok(match verdict {
         Verdict::Trusted => Precheck::Trusted,
@@ -103,7 +108,7 @@ pub fn trust(key: &HostKey) -> Result<PathBuf, VfsError> {
 /// password for [`AuthMethod::Password`], or a key passphrase for
 /// [`AuthMethod::Key`]; it is not retained after this call.
 pub fn open(target: &Target, secret: Option<&Secret>) -> Result<RemoteAdapter, VfsError> {
-    let opts = build_opts(target, secret);
+    let opts = build_opts(target, &config_for(target), secret);
 
     let client: Box<dyn RemoteFs + Send> = match target.protocol {
         Protocol::Sftp => Box::new(SftpFs::libssh2(opts)),
@@ -161,27 +166,60 @@ const fn agent_identity(auth: AuthMethod) -> Option<SshAgentIdentity> {
     }
 }
 
-fn build_opts(target: &Target, secret: Option<&Secret>) -> SshOpts {
-    let mut opts = SshOpts::new(&target.host)
-        .port(target.port_or_default())
+/// What `~/.ssh/config` says about a target's host.
+///
+/// Called separately by [`precheck`] and [`open`] rather than threaded
+/// between them, because the two are a user decision apart -- a fingerprint
+/// prompt sits in the middle -- and re-reading a small file is cheaper than
+/// carrying resolved state across it.
+fn config_for(target: &Target) -> Resolved {
+    sshconfig::resolve(&target.host, target.username.as_deref())
+}
+
+/// The host and port that will actually be dialled.
+///
+/// `HostName` from the config, unless the bookmark names a host of its own;
+/// an explicit port always wins, because a port typed into a bookmark is a
+/// deliberate override of whatever the config says.
+fn endpoint(target: &Target, config: &Resolved) -> (String, u16) {
+    let host = config
+        .host_name
+        .clone()
+        .unwrap_or_else(|| target.host.clone());
+
+    let port = target
+        .port
+        .or(config.port)
+        .unwrap_or_else(|| target.protocol.default_port());
+
+    (host, port)
+}
+
+/// Build the session options.
+///
+/// `config` is passed in rather than read here so that the tests can state a
+/// config instead of inheriting whatever the machine running them happens to
+/// have in `~/.ssh/config`.
+///
+/// Every value follows the same precedence: the bookmark first, the config
+/// second. The user typed the bookmark more recently than they wrote the
+/// config file, and a field they filled in that was then silently overridden
+/// is the worst of both.
+fn build_opts(target: &Target, config: &Resolved, secret: Option<&Secret>) -> SshOpts {
+    let (host, port) = endpoint(target, config);
+
+    let mut opts = SshOpts::new(host)
+        .port(port)
         .connection_timeout(CONNECT_TIMEOUT);
 
-    if let Some(username) = &target.username {
+    if let Some(username) = target.username.clone().or_else(|| config.user.clone()) {
         opts = opts.username(username);
     }
 
-    // Read ~/.ssh/config, so a bookmark for a host you already configured
-    // picks up its HostName, User, Port and IdentityFile instead of making you
-    // restate all of it. Explicit values above still win: SshOpts only falls
-    // back to the file for what was not set.
+    // Still handed over, because remotefs-ssh resolves `known_hosts` and
+    // relative key paths against it. The config file itself is no longer its
+    // business -- see `super::sshconfig` for why lazysync reads that.
     if let Some(home) = dirs::home_dir() {
-        let config = home.join(".ssh").join("config");
-        if config.is_file() {
-            opts = opts.config_file(
-                &config,
-                remotefs_ssh::SshConfigParseRule::ALLOW_UNSUPPORTED_FIELDS,
-            );
-        }
         opts = opts.home_dir(home);
     }
 
@@ -190,10 +228,14 @@ fn build_opts(target: &Target, secret: Option<&Secret>) -> SshOpts {
     // An explicit key file. Without this, choosing `key` auth and naming an
     // identity file would do nothing at all: `SshOpts` takes a key only
     // through a `SshKeyStorage`, and leaving it unset means the backend falls
-    // back to the agent and `~/.ssh/config` -- which is the right fallback,
-    // but silently ignores what the user actually asked for.
-    if let Some(identity) = &target.identity_file {
-        opts = opts.key_storage(Box::new(FixedKey(identity.clone())));
+    // back to the agent alone -- which silently ignores both what the user
+    // asked for and the `IdentityFile` their config already names.
+    if let Some(identity) = target
+        .identity_file
+        .clone()
+        .or_else(|| config.identity_file.clone())
+    {
+        opts = opts.key_storage(Box::new(FixedKey(identity)));
     }
 
     // libssh2 takes a key passphrase in the same slot as a password, so both
@@ -275,9 +317,55 @@ mod tests {
         for auth in AuthMethod::ALL {
             let mut target = Target::new(Protocol::Sftp, "box");
             target.auth = auth;
-            let _ = build_opts(&target, Some(&Secret::new("x")));
-            let _ = build_opts(&target, None);
+            let _ = build_opts(&target, &Resolved::default(), Some(&Secret::new("x")));
+            let _ = build_opts(&target, &Resolved::default(), None);
         }
+    }
+
+    /// A bookmark that names nothing but a host gets the rest from the config,
+    /// which is the entire point of reading it.
+    #[test]
+    fn the_config_supplies_what_the_bookmark_leaves_out() {
+        let target = Target::new(Protocol::Sftp, "files");
+        let config = Resolved {
+            host_name: Some("files.example.com".into()),
+            port: Some(2222),
+            user: Some("greg".into()),
+            identity_file: Some(PathBuf::from("/home/greg/.ssh/id_files")),
+        };
+
+        assert_eq!(
+            endpoint(&target, &config),
+            ("files.example.com".into(), 2222)
+        );
+    }
+
+    /// And what it does name wins. A port typed into a bookmark that the
+    /// config then overrode would be a field the user filled in for nothing.
+    #[test]
+    fn the_bookmark_wins_over_the_config() {
+        let mut target = Target::new(Protocol::Sftp, "files");
+        target.port = Some(2022);
+
+        let config = Resolved {
+            host_name: Some("files.example.com".into()),
+            port: Some(2222),
+            ..Resolved::default()
+        };
+
+        let (_, port) = endpoint(&target, &config);
+        assert_eq!(port, 2022);
+    }
+
+    /// With no config and no port, the protocol default -- unchanged from
+    /// before any of this.
+    #[test]
+    fn nothing_anywhere_falls_back_to_the_protocol_default() {
+        let target = Target::new(Protocol::Sftp, "box");
+        assert_eq!(
+            endpoint(&target, &Resolved::default()),
+            ("box".into(), 22u16)
+        );
     }
 
     /// SFTP's rename refuses an existing target, which is why the executor has

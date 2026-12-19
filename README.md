@@ -509,7 +509,11 @@ new host asks once, with a `SHA256:` fingerprint you can compare against
 as a prompt to click through.
 
 `~/.ssh/config` is read, so a bookmark for a host you have already configured
-picks up its `HostName`, `User`, `Port` and `IdentityFile`.
+picks up its `HostName`, `User`, `Port` and `IdentityFile`. Anything the
+bookmark states itself wins. `Match` blocks are honoured, except for criteria
+that would mean running a command to decide — `Match ... exec` is skipped
+rather than executed. A config lazysync cannot make sense of is logged and
+ignored: it can furnish a connection, never block one.
 
 `ftps://` is *explicit* FTPS, verified against the webpki root store. There is
 no accept-invalid-certificate option, deliberately: a session that trusted

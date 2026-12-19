@@ -68,7 +68,13 @@ remotefs-ssh = "1.1.0"
 
 # Read ~/.ssh/config, so `lazysync sftp://myhost/` honours the Host block you
 # already wrote rather than making you restate hostname, user, port and key.
-ssh2-config = "0.9.0"
+#
+# Used directly, rather than through `SshOpts::config_file`, because
+# remotefs-ssh pins ssh2-config 0.9 -- which rejects `Match` outright, and so
+# refused to open *any* SSH session on a machine whose config has one. 0.10
+# gives Match its own block and a hook for the criteria it cannot evaluate.
+# See vfs::sshconfig.
+ssh2-config = "0.10.0"
 
 # Host key verification, which remotefs-ssh's libssh2 backend does not do:
 # nothing in it consults known_hosts. Used directly for a pre-flight handshake
