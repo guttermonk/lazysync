@@ -1388,8 +1388,13 @@ impl App {
         match action {
             Action::MoveDown => form.move_cursor(1),
             Action::MoveUp => form.move_cursor(-1),
-            Action::NextChoice => form.cycle(true),
-            Action::PrevChoice => form.cycle(false),
+            // The caret on a text field, the value on a choice. See
+            // `ConnectionForm::horizontal`.
+            Action::NextChoice => form.horizontal(true),
+            Action::PrevChoice => form.horizontal(false),
+            Action::LineStart => form.caret_to_edge(false),
+            Action::LineEnd => form.caret_to_edge(true),
+            Action::DeleteForward => form.delete(),
 
             Action::Submit | Action::Apply => self.save_form(),
 

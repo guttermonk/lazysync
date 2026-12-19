@@ -117,16 +117,47 @@ fn row<'a>(
     let mut spans = vec![
         Span::styled(if focused { "  > " } else { "    " }, label_style),
         Span::styled(format!("{:<18}", field.label), label_style),
-        Span::styled(shown, value_style),
     ];
 
-    // The text cursor, only on an editable field: showing one on a choice
-    // would imply you could type into it.
-    if focused && matches!(field.value, Value::Text(_)) {
-        spans.push(Span::styled(
-            "\u{2588}",
-            Style::default().fg(palette.accent),
-        ));
+    // The caret, only on an editable field: showing one on a choice would
+    // imply you could type into it.
+    //
+    // It is drawn *in* the value rather than after it, because it can now be
+    // anywhere in the string -- a block tacked onto the end was fine while
+    // the field was append-only and would be a lie the moment you press Left.
+    // An empty field shows its placeholder, which is not text you are editing,
+    // so the caret goes before it as a block of its own.
+    match &field.value {
+        Value::Text(text) if focused && !is_empty => {
+            let caret = text.caret_col();
+            let before: String = shown.chars().take(caret).collect();
+            let at: String = shown.chars().skip(caret).take(1).collect();
+            let after: String = shown.chars().skip(caret + 1).collect();
+
+            spans.push(Span::styled(before, value_style));
+            // Reversed rather than a block glyph: at the end of the string
+            // there is no character to invert, so that case keeps the block.
+            if at.is_empty() {
+                spans.push(Span::styled(
+                    "\u{2588}",
+                    Style::default().fg(palette.accent),
+                ));
+            } else {
+                spans.push(Span::styled(
+                    at,
+                    value_style.add_modifier(Modifier::REVERSED),
+                ));
+                spans.push(Span::styled(after, value_style));
+            }
+        }
+        Value::Text(_) if focused => {
+            spans.push(Span::styled(
+                "\u{2588}",
+                Style::default().fg(palette.accent),
+            ));
+            spans.push(Span::styled(shown, value_style));
+        }
+        _ => spans.push(Span::styled(shown, value_style)),
     }
 
     spans.push(Span::styled(
@@ -139,7 +170,7 @@ fn row<'a>(
 
 fn value_text(field: &super::form::Field) -> String {
     match &field.value {
-        Value::Text(text) => text.clone(),
+        Value::Text(text) => text.as_str().to_owned(),
         Value::Choice { options, selected } => options.get(*selected).cloned().unwrap_or_default(),
         Value::Flag(true) => "yes".into(),
         Value::Flag(false) => "no".into(),
@@ -190,7 +221,10 @@ fn draw_footer(
 
 #[cfg(test)]
 mod tests {
-    use super::{super::form::FieldId, *};
+    use super::{
+        super::form::{FieldId, TextInput},
+        *,
+    };
 
     /// Pins the exact field list.
     ///
@@ -224,6 +258,64 @@ mod tests {
             "the connection form's fields changed -- if a secret was added, it must not be \
              here: passwords are prompted for and optionally kept in the keyring"
         );
+    }
+
+    /// A row, as the caret tests want it: focused, relevant, and text.
+    fn text_row(text: TextInput) -> Vec<String> {
+        let field = super::super::form::Field {
+            id: FieldId::Host,
+            label: "Host",
+            value: Value::Text(text),
+            placeholder: "example.com",
+            hint: "",
+        };
+
+        row(
+            &field,
+            true,
+            true,
+            &crate::config::Theme::default().palette().unwrap(),
+        )
+        .spans
+        .iter()
+        .map(|span| span.content.to_string())
+        .collect()
+    }
+
+    /// The caret is drawn where it actually is. A block appended to the end
+    /// of the value was fine while the field was append-only; now it would
+    /// show the caret somewhere it is not, which is worse than showing none.
+    #[test]
+    fn the_caret_is_drawn_inside_the_value() {
+        let mut text = TextInput::new("example.com");
+        text.start();
+        text.right();
+        text.right();
+
+        let spans = text_row(text);
+
+        // label, then the value split around the caret.
+        assert!(
+            spans.contains(&"ex".to_string()),
+            "what is before the caret: {spans:?}"
+        );
+        assert!(
+            spans.contains(&"a".to_string()),
+            "the character under it, drawn reversed: {spans:?}"
+        );
+        assert!(
+            spans.contains(&"mple.com".to_string()),
+            "and what is after: {spans:?}"
+        );
+    }
+
+    /// At the end there is no character to invert, so the block stays.
+    #[test]
+    fn a_caret_past_the_last_character_is_a_block() {
+        let spans = text_row(TextInput::new("box"));
+
+        assert!(spans.contains(&"box".to_string()), "{spans:?}");
+        assert!(spans.contains(&"\u{2588}".to_string()), "{spans:?}");
     }
 
     /// Every row has to render without panicking at a realistic width,

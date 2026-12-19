@@ -42,11 +42,124 @@ pub enum FieldId {
     RememberPassword,
 }
 
+/// A text field's contents, and where in them the next character goes.
+///
+/// The caret exists because the field used to be append-only: fixing a typo
+/// in the middle of a hostname meant backspacing over everything after it and
+/// typing it again. It is a *byte* offset rather than a character index, since
+/// that is what `String::insert` and `String::remove` take, and it is only
+/// ever moved to a character boundary -- a caret halfway through a multi-byte
+/// character would panic both of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextInput {
+    value: String,
+    caret: usize,
+}
+
+impl TextInput {
+    /// Existing text, with the caret at the end of it.
+    ///
+    /// The end rather than the start because the form opens on a filled-in
+    /// bookmark, and appending is what you most often want to do to a value
+    /// that is already nearly right.
+    pub fn new(value: impl Into<String>) -> Self {
+        let value = value.into();
+        Self {
+            caret: value.len(),
+            value,
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+
+    /// How many characters sit before the caret.
+    ///
+    /// Columns, for drawing: the renderer splits the string here, and a byte
+    /// offset would put the caret in the wrong place the moment a path
+    /// contains anything non-ASCII.
+    pub fn caret_col(&self) -> usize {
+        self.value[..self.caret].chars().count()
+    }
+
+    pub fn insert(&mut self, ch: char) {
+        self.value.insert(self.caret, ch);
+        self.caret += ch.len_utf8();
+    }
+
+    /// Delete the character before the caret.
+    pub fn backspace(&mut self) {
+        if let Some(previous) = self.previous_boundary() {
+            self.value.remove(previous);
+            self.caret = previous;
+        }
+    }
+
+    /// Delete the character under the caret, leaving it where it is.
+    pub fn delete(&mut self) {
+        if self.caret < self.value.len() {
+            self.value.remove(self.caret);
+        }
+    }
+
+    pub fn left(&mut self) {
+        if let Some(previous) = self.previous_boundary() {
+            self.caret = previous;
+        }
+    }
+
+    pub fn right(&mut self) {
+        if let Some(next) = self.next_boundary() {
+            self.caret = next;
+        }
+    }
+
+    pub const fn start(&mut self) {
+        self.caret = 0;
+    }
+
+    pub const fn end(&mut self) {
+        self.caret = self.value.len();
+    }
+
+    fn previous_boundary(&self) -> Option<usize> {
+        self.value[..self.caret]
+            .chars()
+            .next_back()
+            .map(|ch| self.caret - ch.len_utf8())
+    }
+
+    fn next_boundary(&self) -> Option<usize> {
+        self.value[self.caret..]
+            .chars()
+            .next()
+            .map(|ch| self.caret + ch.len_utf8())
+    }
+}
+
+impl From<&str> for TextInput {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<String> for TextInput {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
 /// What a field holds, which decides how keys reach it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Value {
-    /// Free text. Printable keys insert; backspace deletes.
-    Text(String),
+    /// Free text. Printable keys insert at the caret; backspace deletes
+    /// behind it; the arrow keys move it.
+    Text(TextInput),
     /// One of a fixed set, cycled with the arrow keys.
     Choice {
         options: Vec<String>,
@@ -59,7 +172,7 @@ pub enum Value {
 impl Value {
     fn as_text(&self) -> &str {
         match self {
-            Self::Text(text) => text,
+            Self::Text(text) => text.as_str(),
             Self::Choice { options, selected } => options.get(*selected).map_or("", String::as_str),
             Self::Flag(true) => "yes",
             Self::Flag(false) => "no",
@@ -167,7 +280,7 @@ impl ConnectionForm {
             Field {
                 id: FieldId::Name,
                 label: "Name",
-                value: Value::Text(bookmark.name.clone()),
+                value: Value::Text(TextInput::new(bookmark.name.clone())),
                 placeholder: "required",
                 hint: "What the bookmark list shows. The only thing shown when you open it.",
             },
@@ -184,21 +297,25 @@ impl ConnectionForm {
             Field {
                 id: FieldId::Host,
                 label: "Host",
-                value: Value::Text(bookmark.host.clone()),
+                value: Value::Text(TextInput::new(bookmark.host.clone())),
                 placeholder: "required",
                 hint: "A name from ~/.ssh/config works, and brings its settings with it.",
             },
             Field {
                 id: FieldId::Port,
                 label: "Port",
-                value: Value::Text(bookmark.port.map(|p| p.to_string()).unwrap_or_default()),
+                value: Value::Text(TextInput::new(
+                    bookmark.port.map(|p| p.to_string()).unwrap_or_default(),
+                )),
                 placeholder: "default for the protocol",
                 hint: "Leave empty unless the server uses a non-standard port.",
             },
             Field {
                 id: FieldId::Username,
                 label: "Username",
-                value: Value::Text(bookmark.username.clone().unwrap_or_default()),
+                value: Value::Text(TextInput::new(
+                    bookmark.username.clone().unwrap_or_default(),
+                )),
                 placeholder: "from ~/.ssh/config, then your login name",
                 hint: "Leave empty to let ssh decide.",
             },
@@ -215,46 +332,48 @@ impl ConnectionForm {
             Field {
                 id: FieldId::IdentityFile,
                 label: "Key file",
-                value: Value::Text(
+                value: Value::Text(TextInput::new(
                     bookmark
                         .identity_file
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default(),
-                ),
+                )),
                 placeholder: "from ~/.ssh/config",
                 hint: "Only for `key` auth. An agent-loaded key needs nothing here.",
             },
             Field {
                 id: FieldId::RemotePath,
                 label: "Remote path",
-                value: Value::Text(
+                value: Value::Text(TextInput::new(
                     bookmark
                         .remote_path
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default(),
-                ),
+                )),
                 placeholder: "your remote home directory",
                 hint: "Opened in the right pane.",
             },
             Field {
                 id: FieldId::LocalPath,
                 label: "Local path",
-                value: Value::Text(
+                value: Value::Text(TextInput::new(
                     bookmark
                         .local_path
                         .as_ref()
                         .map(|p| p.display().to_string())
                         .unwrap_or_default(),
-                ),
+                )),
                 placeholder: "the working directory",
                 hint: "Opened in the left pane, and matched by zide auto-open.",
             },
             Field {
                 id: FieldId::SyncProfile,
                 label: "Sync profile",
-                value: Value::Text(bookmark.sync_profile.clone().unwrap_or_default()),
+                value: Value::Text(TextInput::new(
+                    bookmark.sync_profile.clone().unwrap_or_default(),
+                )),
                 placeholder: "none",
                 hint: "A [profiles.<name>] entry in config.toml.",
             },
@@ -346,13 +465,52 @@ impl ConnectionForm {
 
     pub fn insert(&mut self, ch: char) {
         if let Value::Text(text) = &mut self.focused_mut().value {
-            text.push(ch);
+            text.insert(ch);
         }
     }
 
     pub fn backspace(&mut self) {
         if let Value::Text(text) = &mut self.focused_mut().value {
-            text.pop();
+            text.backspace();
+        }
+    }
+
+    /// Delete forward, under the caret.
+    pub fn delete(&mut self) {
+        if let Value::Text(text) = &mut self.focused_mut().value {
+            text.delete();
+        }
+    }
+
+    /// What Left and Right do, which depends on what the row holds.
+    ///
+    /// On a text field they move the caret; on a choice or a flag they change
+    /// the value. One key doing two things reads like a compromise and is not
+    /// one: the arrows are the *only* keys a form can spare -- every printable
+    /// key is literal text here -- and on a field with no choices to cycle
+    /// they were previously doing nothing at all.
+    pub fn horizontal(&mut self, forward: bool) {
+        match &mut self.focused_mut().value {
+            Value::Text(text) => {
+                if forward {
+                    text.right();
+                } else {
+                    text.left();
+                }
+            }
+            value => value.cycle(forward),
+        }
+    }
+
+    /// Caret to the start or the end of a text field. Nothing on the others,
+    /// where there is no position to be at.
+    pub fn caret_to_edge(&mut self, end: bool) {
+        if let Value::Text(text) = &mut self.focused_mut().value {
+            if end {
+                text.end();
+            } else {
+                text.start();
+            }
         }
     }
 
@@ -473,7 +631,7 @@ mod tests {
 
     fn set(form: &mut ConnectionForm, id: FieldId, text: &str) {
         let field = form.fields.iter_mut().find(|f| f.id == id).unwrap();
-        field.value = Value::Text(text.into());
+        field.value = Value::Text(TextInput::new(text));
     }
 
     fn choose(form: &mut ConnectionForm, id: FieldId, wanted: &str) {
@@ -483,6 +641,129 @@ mod tests {
         } else {
             panic!("{id:?} is not a choice field");
         }
+    }
+
+    // ── The caret ────────────────────────────────────────────────────────
+
+    /// The complaint this exists for: fixing a typo in the middle of a value
+    /// used to mean deleting everything after it and typing it again.
+    #[test]
+    fn a_character_can_be_inserted_in_the_middle() {
+        let mut text = TextInput::new("exmple.com");
+
+        for _ in 0..8 {
+            text.left();
+        }
+        text.insert('a');
+
+        assert_eq!(text.as_str(), "example.com");
+        assert_eq!(
+            text.caret_col(),
+            3,
+            "the caret follows what was typed, so the next character lands after it"
+        );
+    }
+
+    #[test]
+    fn backspace_takes_the_character_behind_the_caret_and_delete_the_one_under_it() {
+        let mut text = TextInput::new("hosts");
+        text.backspace();
+        assert_eq!(text.as_str(), "host");
+
+        text.start();
+        text.delete();
+        assert_eq!(text.as_str(), "ost");
+        assert_eq!(text.caret_col(), 0, "delete leaves the caret where it was");
+    }
+
+    /// Both ends are walls, not wraps: a caret that jumped to the far end of
+    /// the value on one keypress too many would move text you were not
+    /// looking at.
+    #[test]
+    fn the_caret_stops_at_both_ends() {
+        let mut text = TextInput::new("ab");
+
+        text.start();
+        text.left();
+        assert_eq!(text.caret_col(), 0);
+
+        text.end();
+        text.right();
+        assert_eq!(text.caret_col(), 2);
+
+        // And deleting at either end does nothing rather than panicking.
+        text.delete();
+        text.start();
+        text.backspace();
+        assert_eq!(text.as_str(), "ab");
+    }
+
+    /// A byte offset moved by one would land inside a multi-byte character
+    /// and panic `String::insert`. Paths and passwords are not ASCII-only.
+    #[test]
+    fn the_caret_steps_over_whole_characters() {
+        let mut text = TextInput::new("naïve");
+
+        text.left();
+        text.left();
+        text.left();
+        text.insert('-');
+
+        assert_eq!(text.as_str(), "na-ïve");
+
+        text.start();
+        for _ in 0..4 {
+            text.right();
+        }
+        text.backspace();
+        assert_eq!(text.as_str(), "na-ve");
+    }
+
+    /// Left and Right have to keep working on a choice field, where there is
+    /// no caret and they are the only way to change the value.
+    #[test]
+    fn the_arrows_still_cycle_a_choice_field() {
+        let mut form = ConnectionForm::new();
+        form.cursor = form
+            .fields
+            .iter()
+            .position(|f| f.id == FieldId::Protocol)
+            .unwrap();
+
+        let before = form.focused().value.as_text().to_owned();
+        form.horizontal(true);
+        assert_ne!(form.focused().value.as_text(), before);
+
+        form.horizontal(false);
+        assert_eq!(form.focused().value.as_text(), before);
+    }
+
+    /// And on a text field they must move the caret instead of doing nothing,
+    /// which is what cycling a text field amounted to.
+    #[test]
+    fn the_arrows_move_the_caret_on_a_text_field() {
+        let mut form = ConnectionForm::new();
+        form.cursor = form
+            .fields
+            .iter()
+            .position(|f| f.id == FieldId::Name)
+            .unwrap();
+
+        for ch in "box".chars() {
+            form.insert(ch);
+        }
+        form.horizontal(false);
+        form.insert('!');
+
+        assert_eq!(form.focused().value.as_text(), "bo!x");
+
+        form.caret_to_edge(false);
+        form.insert('>');
+        assert_eq!(form.focused().value.as_text(), ">bo!x");
+
+        form.caret_to_edge(true);
+        form.insert('<');
+        assert_eq!(form.focused().value.as_text(), ">bo!x<");
     }
 
     #[test]

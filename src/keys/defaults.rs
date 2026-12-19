@@ -295,8 +295,13 @@ fn form() -> Keymap {
         (Action::MoveDown, n(Key::Tab)),
         (Action::MoveUp, n(Key::Up)),
         (Action::MoveUp, n(Key::BackTab)),
+        // On a choice field these change the value; on a text field they move
+        // the caret, which is the only pair of keys free to do it.
         (Action::NextChoice, n(Key::Right)),
         (Action::PrevChoice, n(Key::Left)),
+        (Action::LineStart, n(Key::Home)),
+        (Action::LineEnd, n(Key::End)),
+        (Action::DeleteForward, n(Key::Delete)),
         (Action::Submit, n(Key::Enter)),
         (Action::Cancel, n(Key::Esc)),
         (Action::Cancel, ctrl('c')),

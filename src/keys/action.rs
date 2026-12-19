@@ -216,10 +216,18 @@ pub enum Action {
     /// Edit the selected connection -- the only place its details are shown.
     EditItem,
     DeleteItem,
-    /// Next value of a choice field. Bound to the arrow keys rather than
-    /// `h`/`l`, which in a form are literal characters.
+    /// Next value of a choice field, or one character right in a text field.
+    /// Bound to the arrow keys rather than `h`/`l`, which in a form are
+    /// literal characters -- which is also why the same key has to serve
+    /// both: there is no second pair to spare.
     NextChoice,
     PrevChoice,
+    /// Caret to the start of a text field.
+    LineStart,
+    /// Caret to the end of a text field.
+    LineEnd,
+    /// Delete the character under the caret, as Backspace does behind it.
+    DeleteForward,
 
     // ── Generic ──────────────────────────────────────────────────────────
     /// Hand the selected file to the system's default application.
@@ -329,8 +337,11 @@ impl Action {
             Self::NewItem => "Add a new connection",
             Self::EditItem => "Edit this connection",
             Self::DeleteItem => "Delete this connection",
-            Self::NextChoice => "Next value",
-            Self::PrevChoice => "Previous value",
+            Self::NextChoice => "Next value, or right one character",
+            Self::PrevChoice => "Previous value, or left one character",
+            Self::LineStart => "Start of the field",
+            Self::LineEnd => "End of the field",
+            Self::DeleteForward => "Delete the character under the caret",
 
             Self::OpenExternal => "Open the file in the system's default application",
             Self::Submit => "Accept",
@@ -421,6 +432,9 @@ impl Action {
             Self::DeleteItem => "delete",
             Self::NextChoice => "next value",
             Self::PrevChoice => "previous value",
+            Self::LineStart => "start of field",
+            Self::LineEnd => "end of field",
+            Self::DeleteForward => "delete forward",
 
             Self::OpenExternal => "open externally",
             Self::Submit => "accept",
@@ -496,7 +510,10 @@ impl Action {
             | Self::EditItem
             | Self::DeleteItem
             | Self::NextChoice
-            | Self::PrevChoice => "Connections",
+            | Self::PrevChoice
+            | Self::LineStart
+            | Self::LineEnd
+            | Self::DeleteForward => "Connections",
 
             Self::OpenExternal
             | Self::Submit

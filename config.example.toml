@@ -416,11 +416,18 @@ cursor = "fill"
 # In a form, printable keys are literal text, so only keys that cannot be
 # typed are bound. That is why choice fields cycle with the arrow keys rather
 # than with h/l or space: those have to stay available for typing a path.
+#
+# Left and Right therefore do double duty -- the value on a choice field, the
+# caret on a text field -- because there is no second pair to spare. Home, End
+# and Delete go with the caret; Backspace still deletes behind it.
 [keys.form]
 # extra = [
-#     ["NextChoice", "right"],
-#     ["PrevChoice", "left"],
-#     ["Submit",     "enter"],
+#     ["NextChoice",    "right"],
+#     ["PrevChoice",    "left"],
+#     ["LineStart",     "home"],
+#     ["LineEnd",       "end"],
+#     ["DeleteForward", "delete"],
+#     ["Submit",        "enter"],
 # ]
 
 # The transfer progress screen.

@@ -478,6 +478,10 @@ Opening one shows its *name* and, only if needed, a password prompt; host,
 port, username and key path appear solely in the add/edit form. A password can
 be kept in the OS keyring per connection, opt-in via `Remember password`.
 
+In that form every printable key is literal text, so the arrows carry the
+editing: Left and Right move the caret on a text field and change the value on
+a choice field, with Home, End, Delete and Backspace doing the obvious thing.
+
 **An idle session is kept alive**, and put back if it drops anyway:
 
 ```toml
