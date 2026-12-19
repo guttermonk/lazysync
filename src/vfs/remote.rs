@@ -509,6 +509,33 @@ pub fn convert(file: &File) -> Entry {
 }
 
 /// Map a `remotefs` error onto the variants the UI distinguishes.
+/// The reason an authentication was refused, without saying so twice.
+///
+/// `RemoteError` renders as `authentication failed (Invalid response: ...)`
+/// and [`VfsError::AuthFailed`] prefixes it with the same three words, so the
+/// pair arrived on screen as "authentication failed: authentication failed
+/// (...)" -- which buries the only part that says anything.
+fn auth_reason(error: &RemoteError) -> String {
+    let text = error.to_string();
+
+    let reason = text
+        .strip_prefix("authentication failed")
+        .map_or(text.as_str(), |rest| {
+            rest.trim_start_matches([' ', ':']).trim()
+        });
+    let reason = reason
+        .strip_prefix('(')
+        .and_then(|inner| inner.strip_suffix(')'))
+        .unwrap_or(reason);
+
+    if reason.is_empty() {
+        // Nothing left to quote, so say what happened rather than nothing.
+        "the server rejected the credentials".to_owned()
+    } else {
+        reason.to_owned()
+    }
+}
+
 pub fn translate(error: RemoteError, context: &str) -> VfsError {
     match error.kind() {
         // `StatFailed` joins the not-found cases on purpose: a server
@@ -538,7 +565,7 @@ pub fn translate(error: RemoteError, context: &str) -> VfsError {
         },
         // Authentication is the one a user can act on immediately, so it keeps
         // its own variant rather than becoming a generic protocol error.
-        RemoteErrorType::AuthenticationFailed => VfsError::AuthFailed(error.to_string()),
+        RemoteErrorType::AuthenticationFailed => VfsError::AuthFailed(auth_reason(&error)),
         RemoteErrorType::UnsupportedFeature => VfsError::Unsupported(error.to_string()),
         _ => VfsError::Protocol {
             context: context.to_owned(),
@@ -684,6 +711,32 @@ mod tests {
             }
             other => panic!("expected a Protocol error carrying the cause, got {other:?}"),
         }
+    }
+
+    /// What a rejected login actually looked like on screen:
+    ///
+    ///   could not connect: authentication failed: authentication failed
+    ///   (Invalid response: [530] 530 Login incorrect.)
+    ///
+    /// Said three times over, with the one informative clause last.
+    #[test]
+    fn a_refused_login_does_not_say_authentication_failed_twice() {
+        let error = RemoteError::with_source(
+            RemoteErrorType::AuthenticationFailed,
+            std::io::Error::other("Invalid response: [530] 530 Login incorrect."),
+        );
+
+        let message = translate(error, "connecting to box:21").to_string();
+
+        assert!(
+            message.contains("530 Login incorrect"),
+            "the server's own words are the useful part: {message}"
+        );
+        assert_eq!(
+            message.matches("authentication failed").count(),
+            1,
+            "once is enough: {message}"
+        );
     }
 
     #[test]

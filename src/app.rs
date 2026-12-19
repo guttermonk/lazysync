@@ -23,7 +23,7 @@ use crate::{
         Pane, Side,
     },
     config::{Config, Executor, Palette, PaneSide, SyncMode, Watch},
-    connection::{Protocol, Secret},
+    connection::{AuthMethod, Protocol, Secret},
     integrations::zide,
     keys::{Action, Keymaps, Mode, ModifiedKey},
     sync::{
@@ -1191,7 +1191,7 @@ impl App {
             .then(|| secrets::get(&bookmark.name))
             .flatten();
 
-        if bookmark.needs_password_prompt() && stored.is_none() {
+        if must_ask_for_password(bookmark.auth, stored.is_some()) {
             self.connecting = Some(bookmark.clone());
             self.overlay = Overlay::Prompt(Prompt {
                 kind: PromptKind::Password {
@@ -4220,6 +4220,22 @@ fn fetch_for_edit(
     Ok((scratch, local))
 }
 
+/// Whether opening a connection has to stop and ask for a password.
+///
+/// The question is whether one is *in hand*, not whether `remember_password`
+/// is ticked. That box used to decide it, which made it mean "never ask" --
+/// so a bookmark whose password had never been saved (the first open after
+/// ticking it, or a machine with no keyring running) connected with no
+/// password at all. A server answers that with `530 Login incorrect`, which
+/// reads as a wrong password rather than a missing one, and retrying cannot
+/// help because nothing ever asks.
+///
+/// A function so that the rule can be tested without a credential store: the
+/// lookup is the caller's job, and `stored` is its answer.
+const fn must_ask_for_password(auth: AuthMethod, stored: bool) -> bool {
+    auth.needs_secret_upfront() && !stored
+}
+
 /// The credential a silent reconnect would use, or why there isn't one.
 ///
 /// This is the whole of what decides whether auto-reconnect can happen
@@ -4306,6 +4322,35 @@ mod tests {
         let mut config = Config::default();
         config.compare.method = method;
         config
+    }
+
+    mod asking_for_a_password {
+        use super::*;
+        use crate::connection::AuthMethod;
+
+        /// The reported bug. "Remember password" on a connection whose
+        /// password has never been stored meant the session went out with no
+        /// password at all, and the server said `530 Login incorrect`.
+        #[test]
+        fn a_remembered_password_that_is_not_there_is_still_asked_for() {
+            assert!(must_ask_for_password(AuthMethod::Password, false));
+        }
+
+        #[test]
+        fn a_password_already_in_hand_is_not_asked_for_again() {
+            assert!(!must_ask_for_password(AuthMethod::Password, true));
+        }
+
+        /// Agent and key auth never prompt, with or without a keyring entry:
+        /// lazysync has no use for a password on either, and asking for one
+        /// would be asking for something it would then throw away.
+        #[test]
+        fn auth_that_needs_no_secret_never_asks() {
+            for auth in [AuthMethod::Agent, AuthMethod::Key] {
+                assert!(!must_ask_for_password(auth, false));
+                assert!(!must_ask_for_password(auth, true));
+            }
+        }
     }
 
     mod reconnecting {

@@ -202,11 +202,14 @@ impl Bookmark {
         secrets::key_for(&self.name)
     }
 
-    /// Whether opening this bookmark has to ask for anything.
+    /// Whether opening this bookmark asks for a password *without* consulting
+    /// the keyring first.
     ///
-    /// The answer is usually no, which is the whole reason the open screen is
-    /// just a name: agent and key auth need no secret, and a remembered
-    /// password comes from the keyring.
+    /// For the bookmark list's one-line description, which draws on every
+    /// frame and must not hit the credential store to do it. The real
+    /// decision is in `App::collect_secret_and_open` and turns on whether a
+    /// password was actually found: `remember_password` is a statement about
+    /// where the password should be kept, not a promise that one is there.
     pub fn needs_password_prompt(&self) -> bool {
         self.auth.needs_secret_upfront() && !self.remember_password
     }

@@ -183,7 +183,10 @@ fn draw_hints(frame: &mut Frame<'_>, app: &App, area: Rect) {
         } else if bookmark.needs_password_prompt() {
             "will ask for a password".to_string()
         } else if bookmark.remember_password {
-            "password from the keyring".to_string()
+            // "or it asks" rather than a keyring lookup per frame: nothing is
+            // stored until a connection has worked once, so the first open
+            // after ticking the box does prompt.
+            "password from the keyring, or it asks".to_string()
         } else {
             format!("{} auth, no password needed", bookmark.auth)
         };
