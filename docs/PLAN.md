@@ -43,6 +43,8 @@ remotefs 1.0 + -ssh + -ftp      SFTP/SCP/FTP/FTPS, behind one adapter
 ssh2                            the host key pre-check, which remotefs-ssh
                                   does not do at all
 ssh2-config                     reading ~/.ssh/config
+suppaftp                        MLSD listings, which remotefs-ftp never
+                                  sends -- LIST hides dotfiles
 serde + toml                    config, bookmarks, profiles, themes
 serde_json                      the bisync snapshot and the audit log
 keyring                         password storage (Secret Service / kwallet)

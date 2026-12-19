@@ -1513,6 +1513,7 @@ dependencies = [
  "serde_json",
  "ssh2",
  "ssh2-config 0.10.0",
+ "suppaftp",
  "tempfile",
  "thiserror 2.0.21",
  "toml",

@@ -82,6 +82,13 @@ ssh2-config = "0.10.0"
 ssh2 = "0.9"
 remotefs-ftp = { version = "1.0.0", features = ["rustls-aws-lc-rs"] }
 
+# remotefs-ftp's own FTP client, used directly for one thing it does not do:
+# `MLSD`. Its listing is always `LIST`, which servers answer with `ls` -- and
+# `ls` hides dotfiles, so a `.htaccess` never arrived to be shown. Same
+# version remotefs-ftp resolves, so there is one client and one connection.
+# See vfs::ftp::list_mlsd.
+suppaftp = "12"
+
 # Watch mode. The debouncing is lazysync's own rather than
 # notify-debouncer-*: the window is a config option, a burst of saves has to
 # collapse into one *plan* rather than one event per file, and the debouncer

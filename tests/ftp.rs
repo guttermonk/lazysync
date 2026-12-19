@@ -594,10 +594,65 @@ fn the_declared_mtime_granularity_covers_what_list_loses() {
         granularity <= 86_400,
         "granularity of {granularity}s is looser than LIST's actual worst case"
     );
+
+    // Against this server the error is nothing at all, because the listing
+    // goes out as `MLSD` -- see `mlsd_reports_the_exact_second`. The claim
+    // stays at a day regardless: it is declared per protocol, and a server
+    // with no `MLST` in its `FEAT` still answers with `ls`.
     assert!(
-        worst > 60,
-        "the old-file case should have lost more than a minute ({worst}s); if LIST started \
-         carrying seconds, this claim could be tightened"
+        worst <= granularity,
+        "worst error {worst}s is outside the claim of {granularity}s"
+    );
+}
+
+/// `MLSD` is what makes dotfiles appear, and the timestamp is how to prove
+/// it is the command being sent.
+///
+/// `.htaccess` is the file this was reported over: FileZilla showed it,
+/// lazysync did not, because `LIST` is answered with `ls` and `ls` hides
+/// dotfiles. This fixture's `LIST` happens to show them -- pyftpdlib does
+/// its own listing rather than shelling out -- so a test that only checked
+/// for the name would have passed throughout the bug.
+///
+/// The timestamp cannot be faked by the wrong command. `LIST` renders a date
+/// older than six months as `Nov 14  2023`, losing the clock entirely, so an
+/// mtime that comes back exact to the second can only have come from
+/// `modify=20231114221337`.
+#[test]
+fn mlsd_reports_the_exact_second() {
+    let server = server!();
+
+    // Deliberately old, which is where LIST's format loses the most.
+    let epoch = 1_700_000_017;
+    std::fs::write(server.root.join(".htaccess"), b"deny from all").unwrap();
+    filetime::set_file_mtime(
+        server.root.join(".htaccess"),
+        filetime::FileTime::from_unix_time(epoch, 0),
+    )
+    .unwrap();
+
+    let mut fs = server.open();
+    let entries = fs.list(&server.remote("")).expect("list");
+
+    let htaccess = entries
+        .iter()
+        .find(|e| e.name == ".htaccess")
+        .expect("a dotfile has to be listed at all");
+    assert!(htaccess.is_hidden());
+    assert_eq!(
+        htaccess.mtime.expect("a time").timestamp(),
+        epoch,
+        "an exact second means MLSD; LIST would have rounded this to midnight"
+    );
+
+    // And the stat the executor takes before an overwrite has to agree with
+    // the listing the plan was built from. When they disagreed, every
+    // overwrite was skipped as "the destination changed after the plan was
+    // built" -- a sync that reported success and did nothing.
+    let stat = fs.stat(&server.remote(".htaccess")).expect("stat");
+    assert_eq!(
+        stat.mtime, htaccess.mtime,
+        "stat and list must answer with the same command"
     );
 }
 

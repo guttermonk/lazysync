@@ -28,6 +28,7 @@ use remotefs::{
     fs::{File, FileType, ReadOptions, SetMetadata, UnixPex, WriteOptions},
     RemoteError, RemoteErrorType, RemoteFs,
 };
+use remotefs_ftp::FtpFs;
 
 use super::{
     Capabilities, Entry, EntryKind, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
@@ -36,11 +37,41 @@ use crate::connection::{Protocol, Target};
 
 /// A connected remote filesystem.
 pub struct RemoteAdapter {
-    client: Box<dyn RemoteFs + Send>,
+    client: Client,
     protocol: Protocol,
     target: Target,
     /// Where `GoHome` goes, and the default starting directory.
     home: Option<PathBuf>,
+}
+
+/// The connected client.
+///
+/// An enum rather than one `dyn RemoteFs`, for a single reason: listing a
+/// directory with `MLSD` needs the concrete `FtpFs`, and `MLSD` is what makes
+/// dotfiles appear over FTP at all. Everything else in here goes through the
+/// trait, so the split costs one `as_remote()` and nothing else.
+enum Client {
+    /// SFTP and SCP, which need nothing the trait does not offer.
+    Remote(Box<dyn RemoteFs + Send>),
+    /// FTP and FTPS, with whether the server offered `MLSD`.
+    Ftp { client: Box<FtpFs>, mlsd: bool },
+}
+
+impl Client {
+    fn as_remote(&mut self) -> &mut (dyn RemoteFs + Send) {
+        match self {
+            Self::Remote(client) => client.as_mut(),
+            Self::Ftp { client, .. } => client.as_mut(),
+        }
+    }
+
+    /// For the one question that can be asked without a round trip.
+    fn as_remote_ref(&self) -> &(dyn RemoteFs + Send) {
+        match self {
+            Self::Remote(client) => client.as_ref(),
+            Self::Ftp { client, .. } => client.as_ref(),
+        }
+    }
 }
 
 impl RemoteAdapter {
@@ -56,8 +87,25 @@ impl RemoteAdapter {
         home: Option<PathBuf>,
     ) -> Self {
         Self {
-            client,
+            client: Client::Remote(client),
             protocol,
+            target,
+            home,
+        }
+    }
+
+    /// Wrap a connected FTP client, keeping it concrete.
+    ///
+    /// `mlsd` is what the server said when asked, not what it will be asked:
+    /// a listing cannot stop to run `FEAT`, and the answer does not change
+    /// within a session.
+    pub fn ftp(client: FtpFs, mlsd: bool, target: Target, home: Option<PathBuf>) -> Self {
+        Self {
+            client: Client::Ftp {
+                client: Box::new(client),
+                mlsd,
+            },
+            protocol: target.protocol,
             target,
             home,
         }
@@ -72,11 +120,11 @@ impl RemoteAdapter {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.client.is_connected()
+        self.client.as_remote_ref().is_connected()
     }
 
     pub fn disconnect(&mut self) {
-        if let Err(e) = self.client.disconnect() {
+        if let Err(e) = self.client.as_remote().disconnect() {
             // Worth a log line and nothing more: the session is being thrown
             // away regardless.
             tracing::debug!("disconnect from {}: {e}", self.target.display());
@@ -96,7 +144,7 @@ impl RemoteAdapter {
     /// channel just fails -- see `ftp::open`, which reads it off the live
     /// client before it is boxed up in here.
     pub fn probe_home_via_shell_pwd(&mut self) -> Option<PathBuf> {
-        let output = self.client.exec("pwd").ok()?;
+        let output = self.client.as_remote().exec("pwd").ok()?;
         let path = output.stdout.trim();
         if path.starts_with('/') {
             Some(PathBuf::from(path))
@@ -118,6 +166,7 @@ impl RemoteAdapter {
     /// about which host.
     pub fn connect_now(&mut self) -> Result<(), VfsError> {
         self.client
+            .as_remote()
             .connect()
             .map(|_| ())
             .map_err(|e| translate(e, "connecting"))
@@ -152,7 +201,7 @@ impl Vfs for RemoteAdapter {
         // A path that has gone missing is not a dead connection: somebody
         // deleted a directory on the server, which the next reload will show
         // honestly. Only the connection errors propagate.
-        match self.client.stat(path) {
+        match self.client.as_remote().stat(path) {
             Ok(_) => Ok(()),
             Err(e) => {
                 let translated = translate(e, &format!("checking {}", path.display()));
@@ -166,8 +215,19 @@ impl Vfs for RemoteAdapter {
     }
 
     fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+        // `MLSD` where the server has it, because `LIST` is answered with
+        // `ls` and `ls` hides dotfiles -- see `super::ftp::list_mlsd`. The
+        // fallback is the call every other protocol makes, so a server
+        // without `MLSD` behaves exactly as it did before.
+        if let Client::Ftp { client, mlsd: true } = &mut self.client {
+            if let Some(files) = super::ftp::list_mlsd(client, path) {
+                return Ok(files.iter().map(convert).collect());
+            }
+        }
+
         let files = self
             .client
+            .as_remote()
             .list_dir(path)
             .map_err(|e| translate(e, &format!("listing {}", path.display())))?;
 
@@ -179,7 +239,7 @@ impl Vfs for RemoteAdapter {
         // is a *directory*, because following the other pane into a path that
         // happens to be a file would show an empty listing with no
         // explanation.
-        match self.client.stat(path) {
+        match self.client.as_remote().stat(path) {
             Ok(file) => matches!(file.metadata.file_type, FileType::Directory),
             Err(_) => false,
         }
@@ -202,7 +262,7 @@ impl Vfs for RemoteAdapter {
         }
 
         for dir in missing.iter().rev() {
-            match self.client.create_dir(dir, Some(mode)) {
+            match self.client.as_remote().create_dir(dir, Some(mode)) {
                 Ok(()) => {}
                 // Not an error: two panes following each other can both ask
                 // for the same path, and a race between them is harmless.
@@ -215,8 +275,19 @@ impl Vfs for RemoteAdapter {
     }
 
     fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+        // `MLST` to match the listing. The two have to agree: the executor
+        // compares a stat taken now against what the plan recorded from a
+        // listing, and two commands that round timestamps differently make
+        // every unchanged file look freshly edited. See `ftp::stat_mlst`.
+        if let Client::Ftp { client, mlsd: true } = &mut self.client {
+            if let Some(file) = super::ftp::stat_mlst(client, path) {
+                return Ok(convert(&file));
+            }
+        }
+
         let file = self
             .client
+            .as_remote()
             .stat(path)
             .map_err(|e| translate(e, &format!("stat {}", path.display())))?;
         Ok(convert(&file))
@@ -229,6 +300,7 @@ impl Vfs for RemoteAdapter {
         }
         let stream = self
             .client
+            .as_remote()
             .open(path, &opts)
             .map_err(|e| translate(e, &format!("opening {}", path.display())))?;
         Ok(Box::new(RemoteRead {
@@ -258,9 +330,9 @@ impl Vfs for RemoteAdapter {
         }
 
         let stream = if append {
-            self.client.append(path, &opts)
+            self.client.as_remote().append(path, &opts)
         } else {
-            self.client.create(path, &opts)
+            self.client.as_remote().create(path, &opts)
         }
         .map_err(|e| translate(e, &format!("opening {} for writing", path.display())))?;
 
@@ -272,6 +344,7 @@ impl Vfs for RemoteAdapter {
 
     fn read_into(&mut self, path: &Path, dest: &mut (dyn Write + Send)) -> Result<u64, VfsError> {
         self.client
+            .as_remote()
             .read_file(path, &ReadOptions::default(), dest)
             .map_err(|e| translate(e, &format!("reading {}", path.display())))
     }
@@ -291,6 +364,7 @@ impl Vfs for RemoteAdapter {
         }
 
         self.client
+            .as_remote()
             .write_file(path, &opts, src)
             .map_err(|e| translate(e, &format!("writing {}", path.display())))
     }
@@ -312,6 +386,7 @@ impl Vfs for RemoteAdapter {
         }
 
         self.client
+            .as_remote()
             .set_metadata(path, &set)
             .map_err(|e| translate(e, &format!("setting metadata on {}", path.display())))
     }
@@ -328,24 +403,27 @@ impl Vfs for RemoteAdapter {
 
         let set = SetMetadata::default().mode(UnixPex::from(mode & 0o7777));
         self.client
+            .as_remote()
             .set_metadata(path, &set)
             .map_err(|e| translate(e, &format!("setting the mode on {}", path.display())))
     }
 
     fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
         self.client
+            .as_remote()
             .remove_file(path)
             .map_err(|e| translate(e, &format!("removing {}", path.display())))
     }
 
     fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
         self.client
+            .as_remote()
             .remove_dir_all(path)
             .map_err(|e| translate(e, &format!("removing {}", path.display())))
     }
 
     fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
-        self.client.rename(from, to).map_err(|e| {
+        self.client.as_remote().rename(from, to).map_err(|e| {
             translate(
                 e,
                 &format!("renaming {} to {}", from.display(), to.display()),
