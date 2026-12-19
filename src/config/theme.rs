@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use ratatui::style::Color;
+use ratatui::style::{Color, Modifier, Style};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// `[theme]`
@@ -26,6 +26,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 #[serde(deny_unknown_fields, default)]
 pub struct Theme {
     pub preset: Preset,
+    /// How the cursor row is marked.
+    pub cursor: CursorMark,
     /// Per-slot overrides applied over the preset.
     pub colors: BTreeMap<String, ColorSpec>,
 }
@@ -34,6 +36,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             preset: Preset::Terminal,
+            cursor: CursorMark::default(),
             colors: BTreeMap::new(),
         }
     }
@@ -46,11 +49,31 @@ impl Theme {
     /// the same reason the config denies unknown fields.
     pub fn palette(&self) -> Result<Palette, UnknownColorSlot> {
         let mut palette = self.preset.palette();
+        palette.cursor = self.cursor;
         for (slot, spec) in &self.colors {
             palette.set(slot, spec.0)?;
         }
         Ok(palette)
     }
+}
+
+/// How the row under the cursor is distinguished from the rest.
+///
+/// `Fill` repaints the row, which is unambiguous and loses what the row's own
+/// colour was saying: a directory under the cursor stops looking like a
+/// directory. `Bold` is lazygit's approach -- leave the colours alone and add
+/// weight -- which keeps that information at the cost of a quieter cursor.
+///
+/// Neither is right for everyone, which is why it is a setting and not a
+/// decision taken here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CursorMark {
+    /// `cursor_fg` on `cursor_bg`, over whatever the row was.
+    #[default]
+    Fill,
+    /// Bold, keeping the row's own colours.
+    Bold,
 }
 
 /// A built-in palette.
@@ -88,6 +111,11 @@ pub struct Palette {
 
     pub cursor_fg: Color,
     pub cursor_bg: Color,
+    /// Not a colour, and here anyway: the palette is what the drawing code is
+    /// handed, and a cursor style assembled from two separate arguments is one
+    /// that some call site will eventually get half right. [`Palette::set`]
+    /// does not reach it, so it is not a `[theme.colors]` slot.
+    pub cursor: CursorMark,
 
     pub status_fg: Color,
     pub status_bg: Color,
@@ -99,6 +127,35 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// What marks the row under the cursor, in every list that has one.
+    ///
+    /// One method rather than two fields read at five call sites, so that a
+    /// new list cannot accidentally mark its cursor a different way.
+    pub fn cursor_style(&self) -> Style {
+        match self.cursor {
+            CursorMark::Fill => Style::default().fg(self.cursor_fg).bg(self.cursor_bg),
+            // Deliberately no colours: ratatui patches this over the row, so
+            // setting none leaves a directory blue and a symlink cyan and
+            // only adds weight -- which is the whole point of asking for it.
+            CursorMark::Bold => Style::default().add_modifier(Modifier::BOLD),
+        }
+    }
+
+    /// What a marked entry's name looks like.
+    ///
+    /// Bold under `fill`, and *not* bold under `bold`, where the cursor has
+    /// claimed weight for itself. Two signals drawn identically are worse
+    /// than one drawn quietly: a marked row keeps its `*` prefix and its
+    /// colour either way, and under `fill` the cursor repaints a marked row
+    /// anyway, so the prefix is already doing this work.
+    pub fn marked_style(&self) -> Style {
+        let style = Style::default().fg(self.marked);
+        match self.cursor {
+            CursorMark::Fill => style.add_modifier(Modifier::BOLD),
+            CursorMark::Bold => style,
+        }
+    }
+
     fn set(&mut self, slot: &str, color: Color) -> Result<(), UnknownColorSlot> {
         let target = match slot {
             "fg" => &mut self.fg,
@@ -155,6 +212,7 @@ impl Preset {
                 marked: Color::Yellow,
                 cursor_fg: Color::Black,
                 cursor_bg: Color::Cyan,
+                cursor: CursorMark::Fill,
                 status_fg: Color::Reset,
                 status_bg: Color::Reset,
                 accent: Color::Cyan,
@@ -176,6 +234,7 @@ impl Preset {
                 marked: rgb(0xf9e2af),
                 cursor_fg: rgb(0x1e1e2e),
                 cursor_bg: rgb(0x89b4fa),
+                cursor: CursorMark::Fill,
                 status_fg: rgb(0xcdd6f4),
                 status_bg: rgb(0x181825),
                 accent: rgb(0x89b4fa),
@@ -197,6 +256,7 @@ impl Preset {
                 marked: rgb(0xfabd2f),
                 cursor_fg: rgb(0x282828),
                 cursor_bg: rgb(0xfabd2f),
+                cursor: CursorMark::Fill,
                 status_fg: rgb(0xebdbb2),
                 status_bg: rgb(0x3c3836),
                 accent: rgb(0xfabd2f),
@@ -218,6 +278,7 @@ impl Preset {
                 marked: rgb(0xebcb8b),
                 cursor_fg: rgb(0x2e3440),
                 cursor_bg: rgb(0x88c0d0),
+                cursor: CursorMark::Fill,
                 status_fg: rgb(0xd8dee9),
                 status_bg: rgb(0x3b4252),
                 accent: rgb(0x88c0d0),
@@ -361,6 +422,66 @@ mod tests {
         assert_eq!(palette.danger, Color::LightRed);
         // Untouched slots keep the preset's value.
         assert_eq!(palette.dir, Color::Rgb(0x81, 0xa1, 0xc1));
+    }
+
+    /// The default is unchanged by any of the cursor work: a filled bar.
+    #[test]
+    fn the_cursor_fills_its_row_by_default() {
+        let style = Theme::default().palette().unwrap().cursor_style();
+
+        assert_eq!(style.fg, Some(Color::Black));
+        assert_eq!(style.bg, Some(Color::Cyan));
+        assert!(!style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    /// lazygit's way: weight, and not a repaint. Setting no colour at all is
+    /// load-bearing -- ratatui patches this style over the row, so an `fg`
+    /// here would be exactly the repaint this mode exists to avoid.
+    #[test]
+    fn a_bold_cursor_leaves_the_rows_own_colours_alone() {
+        let theme: Theme = toml::from_str(r#"cursor = "bold""#).unwrap();
+        let style = theme.palette().unwrap().cursor_style();
+
+        assert_eq!(
+            style.fg, None,
+            "a directory under the cursor stays dir-coloured"
+        );
+        assert_eq!(style.bg, None);
+        assert!(style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    /// Marked entries are bold too, so with a bold cursor the two would be
+    /// drawn identically -- and a marked row under the cursor would look like
+    /// any other marked row. Weight belongs to whichever one asked for it.
+    #[test]
+    fn marking_gives_up_bold_to_a_bold_cursor() {
+        let filled = Theme::default().palette().unwrap();
+        assert!(filled.marked_style().add_modifier.contains(Modifier::BOLD));
+
+        let theme: Theme = toml::from_str(r#"cursor = "bold""#).unwrap();
+        let bold = theme.palette().unwrap();
+        assert!(!bold.marked_style().add_modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            bold.marked_style().fg,
+            Some(filled.marked),
+            "the colour and the `*` still mark it"
+        );
+    }
+
+    /// `cursor` is a `[theme]` key, not a colour. Spelling it into
+    /// `[theme.colors]` must say so rather than quietly doing nothing.
+    #[test]
+    fn the_cursor_mark_is_not_a_colour_slot() {
+        let theme: Theme = toml::from_str(
+            r#"
+            [colors]
+            cursor = "red"
+            "#,
+        )
+        .unwrap();
+
+        let err = theme.palette().unwrap_err();
+        assert!(err.to_string().contains("cursor"), "{err}");
     }
 
     #[test]

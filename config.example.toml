@@ -306,6 +306,20 @@ always_show = ["create", "overwrite", "delete", "conflict"]
 # terminal shows through. Also: "catppuccin-mocha", "gruvbox-dark", "nord".
 preset = "terminal"
 
+# How the row under the cursor is marked.
+#
+#   "fill"   cursor_fg on cursor_bg, painted over whatever the row was
+#   "bold"   bold, keeping the row's own colour -- the way lazygit does it
+#
+# "fill" is unmissable and costs you what the row's colour was saying: a
+# directory under the cursor stops looking like a directory. "bold" keeps that
+# and is quieter, and it takes bold away from marked entries, which would
+# otherwise be drawn the same way (they keep their colour and their `*`).
+#
+# Note that "fill" with cursor_bg = "reset" leaves the cursor row as plain
+# cursor_fg text, which is invisible if cursor_fg matches dir or file.
+cursor = "fill"
+
 # Individual colours can be overridden on top of the preset. Values are either
 # hex ("#89b4fa" or "0x89b4fa") or an ANSI name: reset, black, red, green,
 # yellow, blue, magenta, cyan, gray, dark-gray, and bright-red through

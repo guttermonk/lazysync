@@ -182,7 +182,7 @@ pub fn draw(
             Constraint::Length(24), // delta / reason
         ],
     )
-    .row_highlight_style(Style::default().fg(palette.cursor_fg).bg(palette.cursor_bg));
+    .row_highlight_style(palette.cursor_style());
 
     let mut state =
         TableState::default().with_selected(Some(cursor.min(list.len().saturating_sub(1))));

@@ -98,7 +98,7 @@ pub fn draw(
     let inner = block.inner(body);
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::default().fg(palette.cursor_fg).bg(palette.cursor_bg));
+        .highlight_style(palette.cursor_style());
 
     let mut state = ListState::default().with_selected(Some(cursor.min(entries.len() - 1)));
     frame.render_stateful_widget(list, body, &mut state);

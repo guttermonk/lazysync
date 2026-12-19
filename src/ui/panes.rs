@@ -74,11 +74,7 @@ fn draw_pane(frame: &mut Frame<'_>, app: &mut App, index: usize, area: Rect, hit
         .collect();
 
     let table = Table::new(rows, columns())
-        .row_highlight_style(
-            Style::default()
-                .fg(app.palette.cursor_fg)
-                .bg(app.palette.cursor_bg),
-        )
+        .row_highlight_style(app.palette.cursor_style())
         .highlight_symbol("");
 
     let mut state = TableState::default()
@@ -167,11 +163,8 @@ fn draw_union(frame: &mut Frame<'_>, app: &mut App, areas: [Rect; 2], hits: &mut
             })
             .collect();
 
-        let table = Table::new(rows, union_columns()).row_highlight_style(
-            Style::default()
-                .fg(app.palette.cursor_fg)
-                .bg(app.palette.cursor_bg),
-        );
+        let table =
+            Table::new(rows, union_columns()).row_highlight_style(app.palette.cursor_style());
 
         let mut state = TableState::default().with_selected(Some(cursor));
         frame.render_stateful_widget(table, inner, &mut state);
@@ -310,9 +303,7 @@ fn entry_cells<'a>(entry: &Entry, marked: bool, palette: &Palette) -> Vec<Cell<'
     }
 
     let name_style = if marked {
-        Style::default()
-            .fg(palette.marked)
-            .add_modifier(Modifier::BOLD)
+        palette.marked_style()
     } else {
         Style::default().fg(name_color)
     };
