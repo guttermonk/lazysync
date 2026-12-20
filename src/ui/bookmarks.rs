@@ -21,6 +21,55 @@ use crate::{
     keys::{Action, Mode},
 };
 
+/// Column headings. Short on purpose: a heading wider than the column it
+/// names sets the floor for that column, so "protocol" over `sftp` would cost
+/// four characters of path on every row to say what the row already shows.
+const NAME_HEADER: &str = "connection";
+const VIA_HEADER: &str = "via";
+
+/// One blank column between neighbours, which is also ratatui's default.
+/// Named because the width arithmetic has to account for it.
+const COLUMN_SPACING: usize = 1;
+
+/// How wide a column has to be to hold its heading and its contents.
+///
+/// `cap` is the point past which one long value stops being worth the room it
+/// takes from everything else; the heading is never truncated, since a
+/// shortened heading is noise rather than information.
+fn column_width(header: &str, contents: impl Iterator<Item = usize>, cap: usize) -> usize {
+    let widest = contents.max().unwrap_or(0);
+    widest.min(cap.max(header.len())).max(header.len())
+}
+
+/// How to divide the leftover room between the local and remote paths.
+///
+/// Not down the middle. A remote path is usually `~` and a local one is
+/// usually long, so an even split spent half the row saying nothing while
+/// eliding the half that had something to say. Each column takes what it
+/// needs when both fit, and when they do not the shortfall is shared in
+/// proportion to what each was asking for -- so the long one gives up more
+/// columns than the short one, and neither is squeezed to nothing.
+fn path_widths(paths: &[(String, String)], available: usize) -> (usize, usize) {
+    let widest = |f: fn(&(String, String)) -> &String| {
+        paths
+            .iter()
+            .map(|pair| f(pair).chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+
+    let local = widest(|pair| &pair.0).max("local".len());
+    let remote = widest(|pair| &pair.1).max("remote".len());
+
+    if local + remote <= available {
+        return (local, remote);
+    }
+
+    let wanted = local + remote;
+    let scaled = available * local / wanted.max(1);
+    (scaled, available.saturating_sub(scaled))
+}
+
 pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect, hits: &mut HitMap) {
     let [body, hints_area] =
         Layout::vertical([Constraint::Min(3), Constraint::Length(2)]).areas(area);
@@ -78,26 +127,75 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect, hits: &mut HitMap) {
         return;
     }
 
-    // Room for the paths after the fixed columns and the borders.
-    let path_width = (inner.width as usize).saturating_sub(28) / 2;
+    // Sized to what is actually in them, rather than to a guess. The name
+    // column used to be `Min(12)` next to two 40% path columns, which left it
+    // *exactly* twelve: the percentages took their share first and a
+    // connection called "Delta Gear Sandbox" was shown as "Delta Gear S"
+    // while two thirds of the row sat empty.
+    let name_width = column_width(
+        NAME_HEADER,
+        visible.iter().map(|(_, b)| b.name.chars().count()),
+        // A third of the row at most. A single long name must not squeeze
+        // the paths out of existence for every other line.
+        (inner.width / 3) as usize,
+    );
+    let scheme_width = column_width(
+        VIA_HEADER,
+        visible.iter().map(|(_, b)| b.protocol.scheme().len()),
+        inner.width as usize,
+    );
+
+    // The paths, with `~` for the home directory but nothing elided yet: how
+    // wide each column wants to be is a question about what is in it.
+    let paths: Vec<(String, String)> = visible
+        .iter()
+        .map(|(_, bookmark)| {
+            let full =
+                |path: &std::path::Path| shorten_path(&path.display().to_string(), usize::MAX);
+            (
+                bookmark
+                    .local_path
+                    .as_ref()
+                    .map_or_else(|| "-".into(), |p| full(p)),
+                bookmark
+                    .remote_path
+                    .as_ref()
+                    .map_or_else(|| "~".into(), |p| full(p)),
+            )
+        })
+        .collect();
+
+    // What is left over, shared by the two paths. The subtraction covers the
+    // arrow between them and the one column of spacing on either side of
+    // every column.
+    let for_paths =
+        (inner.width as usize).saturating_sub(name_width + scheme_width + 1 + COLUMN_SPACING * 4);
+    let (local_width, remote_width) = path_widths(&paths, for_paths);
+
+    let selected = app.bookmark_cursor.min(visible.len().saturating_sub(1));
 
     let rows: Vec<Row<'_>> = visible
         .iter()
-        .map(|(_, bookmark)| {
-            let local = bookmark.local_path.as_ref().map_or_else(
-                || "-".to_string(),
-                |p| shorten_path(&p.display().to_string(), path_width),
-            );
-            let remote = bookmark.remote_path.as_ref().map_or_else(
-                || "~".to_string(),
-                |p| shorten_path(&p.display().to_string(), path_width),
-            );
+        .zip(&paths)
+        .enumerate()
+        .map(|(index, ((_, bookmark), (local, remote)))| {
+            let local = shorten_path(local, local_width);
+            let remote = shorten_path(remote, remote_width);
+
+            // Bold on every row except the one under the cursor. Bold on
+            // *all* of them says nothing, and with `cursor = "bold"` it says
+            // less than nothing: the selected row is drawn bold too, so the
+            // name that should stand out looked like every other name. The
+            // cursor keeps the emphasis; the rest of the list keeps the
+            // weight.
+            let name_style = if index == selected {
+                Style::default().fg(palette.fg)
+            } else {
+                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD)
+            };
 
             Row::new(vec![
-                Cell::from(Line::from(Span::styled(
-                    bookmark.name.clone(),
-                    Style::default().fg(palette.fg).add_modifier(Modifier::BOLD),
-                ))),
+                Cell::from(Line::from(Span::styled(bookmark.name.clone(), name_style))),
                 Cell::from(Line::from(Span::styled(
                     bookmark.protocol.scheme().to_string(),
                     Style::default().fg(if bookmark.protocol.is_implemented() {
@@ -125,24 +223,42 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect, hits: &mut HitMap) {
         })
         .collect();
 
+    let header_style = Style::default().fg(palette.dim);
+    let header = Row::new(vec![
+        Cell::from(Span::styled(NAME_HEADER, header_style)),
+        Cell::from(Span::styled(VIA_HEADER, header_style)),
+        Cell::from(Span::styled("local", header_style)),
+        // The arrow column, one character wide and self-explanatory.
+        Cell::from(""),
+        Cell::from(Span::styled("remote", header_style)),
+    ]);
+
     let table = Table::new(
         rows,
         [
-            Constraint::Min(12),
-            Constraint::Length(7),
-            Constraint::Percentage(40),
+            Constraint::Length(name_width as u16),
+            Constraint::Length(scheme_width as u16),
+            Constraint::Length(local_width as u16),
             Constraint::Length(1),
-            Constraint::Percentage(40),
+            Constraint::Length(remote_width as u16),
         ],
     )
+    .header(header)
+    .column_spacing(COLUMN_SPACING as u16)
     .row_highlight_style(palette.cursor_style());
 
-    let mut state = TableState::default().with_selected(Some(
-        app.bookmark_cursor.min(visible.len().saturating_sub(1)),
-    ));
+    let mut state = TableState::default().with_selected(Some(selected));
     frame.render_stateful_widget(table, inner, &mut state);
 
-    hits.rows(inner, state.offset(), visible.len(), Target::Bookmark);
+    // A line lower than `inner`, because the header occupies the first one.
+    // A hit map that forgot it would answer every click with the connection
+    // above the one that was clicked -- see `tests/mouse.rs`.
+    let entries = Rect {
+        y: inner.y + 1,
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    hits.rows(entries, state.offset(), visible.len(), Target::Bookmark);
 
     draw_hints(frame, app, hints_area);
 }
@@ -204,7 +320,58 @@ fn draw_hints(frame: &mut Frame<'_>, app: &App, area: Rect) {
 mod tests {
     use ratatui::{backend::TestBackend, Terminal};
 
+    use super::{column_width, path_widths, NAME_HEADER};
     use crate::{app::App, config::Config};
+
+    fn pairs(rows: &[(&str, &str)]) -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(local, remote)| ((*local).to_owned(), (*remote).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn a_column_fits_its_widest_entry() {
+        assert_eq!(column_width(NAME_HEADER, [4, 24, 9].into_iter(), 40), 24);
+    }
+
+    /// The heading is a floor, not a suggestion: a column narrower than its
+    /// own heading would truncate the one row that explains the rest.
+    #[test]
+    fn a_column_is_never_narrower_than_its_heading() {
+        assert_eq!(
+            column_width(NAME_HEADER, [3].into_iter(), 40),
+            NAME_HEADER.len()
+        );
+    }
+
+    /// And one enormous value does not get to take the row with it.
+    #[test]
+    fn a_column_stops_at_its_cap() {
+        assert_eq!(column_width(NAME_HEADER, [200].into_iter(), 30), 30);
+    }
+
+    /// The common shape of this list: a long local path against a remote `~`.
+    /// Splitting the leftover evenly elided the half that had something to
+    /// say and spent the other half on one character.
+    #[test]
+    fn the_paths_take_what_they_need_when_there_is_room() {
+        let (local, remote) = path_widths(&pairs(&[("~/work/site/public", "~")]), 60);
+
+        assert_eq!(local, "~/work/site/public".len());
+        assert_eq!(remote, "remote".len(), "the heading is the floor");
+    }
+
+    /// When there is not room, both give something up rather than one being
+    /// cut to nothing.
+    #[test]
+    fn a_shortfall_is_shared_in_proportion() {
+        let paths = pairs(&[("/a/very/long/local/path/that/goes/on", "/also/quite/long")]);
+        let (local, remote) = path_widths(&paths, 20);
+
+        assert_eq!(local + remote, 20, "every column of the space is used");
+        assert!(local > remote, "the longer value keeps the larger share");
+        assert!(remote > 0, "and the shorter one is still drawn");
+    }
 
     /// Render the real screen and read the footer off the cells.
     ///

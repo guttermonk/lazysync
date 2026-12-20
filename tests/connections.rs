@@ -799,3 +799,131 @@ username = "deploy"
     );
     assert!(!bookmark.remember_password);
 }
+
+// ── How the list is drawn ────────────────────────────────────────────────
+
+/// The screen as text, plus which cells are bold.
+///
+/// Both halves matter here: the widths are about what the text says, and the
+/// emphasis is about which row you are on.
+fn render(h: &mut Harness, width: u16) -> Vec<(String, String)> {
+    use ratatui::{backend::TestBackend, style::Modifier, Terminal};
+
+    let mut terminal = Terminal::new(TestBackend::new(width, 10)).unwrap();
+    let app = &mut h.app;
+    terminal
+        .draw(|frame| lazysync::ui::draw(frame, app))
+        .unwrap();
+
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| {
+            let text: String = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            let bold: String = (0..buffer.area.width)
+                .map(|x| {
+                    if buffer[(x, y)].modifier.contains(Modifier::BOLD) {
+                        'B'
+                    } else {
+                        ' '
+                    }
+                })
+                .collect();
+            (text, bold)
+        })
+        .collect()
+}
+
+fn with_paths(name: &str, local: &str) -> Bookmark {
+    let mut bookmark = Bookmark::from_target(name, &Target::new(Protocol::Sftp, "example.com"));
+    bookmark.local_path = Some(local.into());
+    bookmark
+}
+
+/// The columns were `Min(12)` for the name beside two `Percentage(40)` paths,
+/// so the percentages took their share first and the name got exactly twelve
+/// columns -- "Delta Gear S" -- with a third of the row left blank.
+#[test]
+fn a_name_is_not_truncated_while_the_row_sits_half_empty() {
+    let mut h = Harness::new(&[
+        with_paths("Delta Gear Sandbox SFTPS", "/srv/www/sandbox"),
+        with_paths("nas", "/srv/backup"),
+    ]);
+
+    let screen = render(&mut h, 100);
+    let text = screen
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        text.contains("Delta Gear Sandbox SFTPS"),
+        "the whole name, not twelve columns of it:\n{text}"
+    );
+    assert!(
+        text.contains("/srv/www/sandbox"),
+        "and the path it belongs to:\n{text}"
+    );
+}
+
+/// Headings, so the two paths are identifiable as local and remote without
+/// opening the connection to find out.
+#[test]
+fn the_columns_say_what_they_are() {
+    let mut h = Harness::new(&[with_paths("nas", "/srv/backup")]);
+
+    let screen = render(&mut h, 100);
+    // Not just "connection": the window's own border says that too.
+    let heading = screen
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .find(|line| line.contains("local") && line.contains("remote"))
+        .expect("a heading row");
+
+    for column in ["connection", "via", "local", "remote"] {
+        assert!(
+            heading.contains(column),
+            "{column:?} missing from {heading:?}"
+        );
+    }
+}
+
+/// The reported one: every name was bold, so with `cursor = "bold"` the row
+/// under the cursor looked like all the others. The cursor keeps the
+/// emphasis, and the rest of the list keeps the weight.
+#[test]
+fn the_selected_name_is_the_one_that_is_not_bold() {
+    let mut h = Harness::new(&[
+        with_paths("first-connection", "/srv/one"),
+        with_paths("second-connection", "/srv/two"),
+    ]);
+
+    let bold_at = |screen: &[(String, String)], needle: &str| {
+        screen
+            .iter()
+            .find(|(line, _)| line.contains(needle))
+            .map(|(line, bold)| {
+                let at = line.find(needle).unwrap();
+                bold[at..at + needle.len()].contains('B')
+            })
+            .unwrap_or_else(|| panic!("{needle:?} is not on screen"))
+    };
+
+    let screen = render(&mut h, 100);
+    assert!(
+        !bold_at(&screen, "first-connection"),
+        "the cursor starts on the first row, which must not be bold"
+    );
+    assert!(
+        bold_at(&screen, "second-connection"),
+        "every other name is bold"
+    );
+
+    // And it follows the cursor rather than being fixed to the first row.
+    h.press("j");
+    let screen = render(&mut h, 100);
+    assert!(bold_at(&screen, "first-connection"));
+    assert!(!bold_at(&screen, "second-connection"));
+}
