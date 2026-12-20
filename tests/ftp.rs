@@ -39,6 +39,9 @@ struct Server {
     /// A second server on which TLS is required, with a self-signed
     /// certificate. `None` when the fixture could not produce one.
     tls_port: Option<u16>,
+    /// A third server with no MLSD, whose LIST hides dotfiles unless asked
+    /// with `-a` -- the shape of server the fallback exists for.
+    legacy_port: Option<u16>,
     user: String,
     pass: String,
     /// The directory the server exposes, on this machine's disk.
@@ -100,6 +103,10 @@ impl Server {
             tls_port: exports
                 .get("LAZYSYNC_TEST_FTPS_PORT")
                 .and_then(|value| value.parse().ok()),
+            // Likewise absent if the pre-RFC-3659 server could not start.
+            legacy_port: exports
+                .get("LAZYSYNC_TEST_FTP_LEGACY_PORT")
+                .and_then(|value| value.parse().ok()),
             user: exports.get("LAZYSYNC_TEST_FTP_USER")?.clone(),
             pass: exports.get("LAZYSYNC_TEST_FTP_PASS")?.clone(),
             root: PathBuf::from(exports.get("LAZYSYNC_TEST_FTP_ROOT")?),
@@ -120,6 +127,18 @@ impl Server {
 
     fn open(&self) -> lazysync::vfs::RemoteAdapter {
         ftp::open(&self.target(), Some(&self.secret())).expect("open an FTP session")
+    }
+
+    /// A session against the pre-RFC-3659 server, or `None` to skip.
+    fn open_legacy(&self) -> Option<lazysync::vfs::RemoteAdapter> {
+        let Some(port) = self.legacy_port else {
+            eprintln!("skipping: the legacy FTP server is not running");
+            return None;
+        };
+
+        let mut target = self.target();
+        target.port = Some(port);
+        Some(ftp::open(&target, Some(&self.secret())).expect("open a legacy FTP session"))
     }
 
     /// The server confines the login to its served directory, so every path
@@ -653,6 +672,58 @@ fn mlsd_reports_the_exact_second() {
     assert_eq!(
         stat.mtime, htaccess.mtime,
         "stat and list must answer with the same command"
+    );
+}
+
+/// A server with no `MLSD` still has to produce its dotfiles.
+///
+/// The fixture for this one hides them the way `ls` does -- which is the
+/// whole reason `LIST -a` is worth sending, and something the stock
+/// pyftpdlib cannot demonstrate, since its own `LIST` shows dotfiles
+/// regardless. Without the fallback, `.hidden` is simply absent here.
+///
+/// It also exercises the second of the two forms: this server reads `-a` on
+/// its own but takes `-a /path` for a filename, so the listing only arrives
+/// if the client changes directory and asks again.
+#[test]
+fn a_server_without_mlsd_is_asked_for_dotfiles_with_dash_a() {
+    let server = server!();
+    let Some(mut fs) = server.open_legacy() else {
+        return;
+    };
+
+    let entries = fs.list(&server.remote("")).expect("list");
+    let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+
+    assert!(
+        names.contains(&".hidden"),
+        "a dotfile on a server that hides them needs asking for: {names:?}"
+    );
+    assert!(
+        names.contains(&"README.md") && names.contains(&"src"),
+        "and everything else still arrives: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|name| matches!(*name, "." | "..")),
+        "`.` and `..` are not entries: {names:?}"
+    );
+
+    // The sizes come from the same `ls -l` columns the ordinary path parses,
+    // so a fallback that misread one would still look plausible.
+    let readme = entries.iter().find(|e| e.name == "README.md").unwrap();
+    assert_eq!(readme.size, 9);
+    let hidden = entries.iter().find(|e| e.name == ".hidden").unwrap();
+    assert_eq!(hidden.size, 1);
+    assert_eq!(hidden.kind, EntryKind::File);
+
+    // And the working directory is where it started, since the second form
+    // has to `CWD` to ask: a session left somewhere else would make every
+    // relative path after it land in the wrong place.
+    let nested = fs.list(&server.remote("src")).expect("list a subdirectory");
+    assert_eq!(
+        nested.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        ["api"],
+        "a second listing has to start from where the first one left the session"
     );
 }
 

@@ -26,6 +26,11 @@
 #                           self-signed certificate -- empty if openssl could
 #                           not make one. Used to prove lazysync refuses an
 #                           untrusted certificate rather than accepting it.
+#   LAZYSYNC_TEST_FTP_LEGACY_PORT
+#                           a third server with no MLSD and a LIST that hides
+#                           dotfiles unless asked with `-a`, which is what the
+#                           servers the fallback exists for actually do. Empty
+#                           if it could not start. See legacy_ftpd.py.
 
 set -euo pipefail
 
@@ -34,10 +39,11 @@ work="${2:?usage: ftpd.sh start|stop <workdir>}"
 
 pidfile="$work/ftpd.pid"
 tls_pidfile="$work/ftpsd.pid"
+legacy_pidfile="$work/legacy.pid"
 
 case "$action" in
 stop)
-    for file in "$pidfile" "$tls_pidfile"; do
+    for file in "$pidfile" "$tls_pidfile" "$legacy_pidfile"; do
         if [[ -f "$file" ]]; then
             kill "$(cat "$file")" 2>/dev/null || true
             rm -f "$file"
@@ -190,9 +196,44 @@ if command -v openssl >/dev/null 2>&1 && tls_port="$(free_port)"; then
     fi
 fi
 
+# A third server, pretending to be from before RFC 3659: no MLSD, and a LIST
+# that hides dotfiles unless asked with `-a`. That combination is what makes
+# `LIST -a` worth sending at all, and the stock pyftpdlib has neither half of
+# it -- so without this the fallback could only be tested against a server
+# that did not need it. See legacy_ftpd.py.
+legacy_port=""
+if legacy_port="$(free_port)"; then
+    nohup python3 "$(dirname "${BASH_SOURCE[0]}")/legacy_ftpd.py" \
+        "$legacy_port" "$work/root" "$user" "$pass" \
+        >"$work/legacy.log" 2>&1 &
+
+    echo $! >"$legacy_pidfile"
+
+    legacy_ready=""
+    legacy_pid="$(cat "$legacy_pidfile")"
+    for _ in $(seq 100); do
+        if (exec 3<>/dev/tcp/127.0.0.1/"$legacy_port") 2>/dev/null; then
+            exec 3<&- 3>&-
+            legacy_ready="yes"
+            break
+        fi
+        kill -0 "$legacy_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [[ -z "$legacy_ready" ]]; then
+        # Exported empty, so the test skips rather than connecting to nothing
+        # and passing for the wrong reason -- the lesson from the TLS server
+        # above.
+        echo "the legacy FTP server did not come up, so those tests will skip:" >&2
+        cat "$work/legacy.log" >&2 || true
+        legacy_port=""
+    fi
+fi
+
 cat <<EOF
 export LAZYSYNC_TEST_FTP_PORT=$port
 export LAZYSYNC_TEST_FTPS_PORT=$tls_port
+export LAZYSYNC_TEST_FTP_LEGACY_PORT=$legacy_port
 export LAZYSYNC_TEST_FTP_USER=$user
 export LAZYSYNC_TEST_FTP_PASS=$pass
 export LAZYSYNC_TEST_FTP_ROOT=$work/root

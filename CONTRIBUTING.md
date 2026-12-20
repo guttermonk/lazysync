@@ -30,7 +30,7 @@ tried.
 
 ```sh
 cargo fmt
-cargo clippy --all-targets -- --deny warnings
+rustup run stable cargo clippy --all-targets -- --deny warnings
 cargo test
 nix build          # what users actually install; CI runs it too
 typos
@@ -38,6 +38,15 @@ typos
 
 CI runs the same set on stable and beta, Linux and macOS, plus `nix flake
 check`.
+
+**`rustup run stable`, not a bare `cargo clippy`.** The dev shell's toolchain
+comes from nixpkgs, which trails the stable release CI installs — at the time
+of writing, clippy 0.1.99 in the shell against 0.1.100 in the job. Clippy
+gains lints between those, so the shell can be green on a tree the `lint` job
+rejects, which is a round trip through CI to learn something a local command
+knew. Inside the shell, `nix develop --command rustup run stable cargo clippy
+--all-targets -- -D warnings` is what the job actually runs. Without rustup,
+expect CI to catch lints you could not.
 
 **`nix build` only sees files git knows about.** A flake's `./.` is its *git*
 source, so a new file you have not `git add`ed is invisible to the build — it

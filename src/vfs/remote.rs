@@ -215,12 +215,18 @@ impl Vfs for RemoteAdapter {
     }
 
     fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
-        // `MLSD` where the server has it, because `LIST` is answered with
-        // `ls` and `ls` hides dotfiles -- see `super::ftp::list_mlsd`. The
-        // fallback is the call every other protocol makes, so a server
-        // without `MLSD` behaves exactly as it did before.
-        if let Client::Ftp { client, mlsd: true } = &mut self.client {
-            if let Some(files) = super::ftp::list_mlsd(client, path) {
+        // Dotfiles have to be asked for over FTP, because `LIST` is answered
+        // with `ls` and `ls` hides them. `MLSD` where the server has it,
+        // `LIST -a` where it does not, and plain `LIST` when neither answers
+        // -- which lists what it always did rather than failing.
+        if let Client::Ftp { client, mlsd } = &mut self.client {
+            let asked = if *mlsd {
+                super::ftp::list_mlsd(client, path)
+            } else {
+                super::ftp::list_all(client, path)
+            };
+
+            if let Some(files) = asked {
                 return Ok(files.iter().map(convert).collect());
             }
         }

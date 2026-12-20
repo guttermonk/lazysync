@@ -23,10 +23,14 @@
 //! `ls -l` -- and `ls` hides dotfiles, so a `.htaccess` never arrived to be
 //! shown however `show_hidden` was set. `MLSD` is RFC 3659's machine-readable
 //! listing: no `ls`, no hiding, and timestamps exact to the second instead of
-//! a date that loses the clock on anything older than six months. `LIST`
-//! remains the fallback, so a server without it behaves as it always did.
-//! [`list_mlsd`] and [`stat_mlst`] have the detail, including why both had to
-//! change together.
+//! a date that loses the clock on anything older than six months.
+//!
+//! A server with no `MLSD` is asked the old way instead, with `LIST -a` --
+//! what FileZilla's "force showing hidden files" and lftp's
+//! `ftp:list-options -a` send. Plain `LIST` is the last fallback, so a server
+//! that answers neither lists exactly what it always did. [`list_mlsd`],
+//! [`list_all`] and [`stat_mlst`] have the detail, including why the listing
+//! and the stat had to change together.
 //!
 //! **FTPS here is *explicit* FTPS**: connect in the clear on the ordinary FTP
 //! port and send `AUTH TLS` before authenticating, which is what RFC 4217
@@ -266,6 +270,97 @@ fn strip_fact(line: &str, fact: &str) -> String {
         .collect();
 
     format!("{kept} {name}")
+}
+
+/// List a directory with `LIST -a`, for a server with no `MLSD`.
+///
+/// The older half of the same problem. `LIST` is answered by running `ls`,
+/// and `ls` hides dotfiles unless asked; `-a` is how every graphical client
+/// asks -- FileZilla's "force showing hidden files", lftp's
+/// `ftp:list-options -a`. Where [`list_mlsd`] is available it is better in
+/// every way and this is never reached, so this exists for the servers that
+/// predate RFC 3659 and the ones that never implemented it.
+///
+/// Two forms, because servers disagree about where the option may go:
+///
+/// 1. `LIST -a <path>` -- one round trip, and what a server that passes the
+///    whole argument string to `ls` understands.
+/// 2. `CWD <path>`, `LIST -a`, `CWD` back -- what FileZilla and lftp send,
+///    and the only form a server that parses the argument itself will take.
+///    pyftpdlib is one of those: it recognises `-a` alone and reads `-a
+///    /path` as a filename, which is why `tests/ftp.rs` exercises this half.
+///
+/// `None` falls back to plain `LIST` through `remotefs-ftp`, whose parser is
+/// stricter than this one about ambiguous names. That is the right direction
+/// to fail in: a listing without dotfiles is incomplete, but a listing with a
+/// misparsed name in it is wrong.
+pub(super) fn list_all(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
+    let remote = path.to_str()?;
+    let stream = client.stream()?;
+
+    let lines = match stream.list(Some(&format!("-a {remote}"))) {
+        Ok(lines) if !lines.is_empty() => lines,
+        // Empty counts as a refusal rather than an empty directory: a server
+        // that read `-a /srv` as a filename answers with nothing, and the
+        // plain `LIST` that follows will report the directory either way.
+        _ => {
+            tracing::debug!("`LIST -a {remote}` gave nothing; trying it from inside the directory");
+
+            let previous = stream.pwd().ok()?;
+            stream.cwd(remote).ok()?;
+            let lines = stream.list(Some("-a"));
+
+            // Put the session back where it was found. lazysync sends
+            // absolute paths, so this changes nothing it does -- but a
+            // working directory left somewhere else is the kind of state that
+            // makes the *next* bug impossible to reason about.
+            if let Err(e) = stream.cwd(&previous) {
+                tracing::debug!("could not return to {previous}: {e}");
+            }
+
+            match lines {
+                Ok(lines) if !lines.is_empty() => lines,
+                _ => return None,
+            }
+        }
+    };
+
+    let mut files = Vec::with_capacity(lines.len());
+    for line in lines {
+        // `ls -l` opens with a block count. It is not an entry.
+        if files.is_empty() && is_total_line(&line) {
+            continue;
+        }
+
+        let entry = line.parse::<ListedFile>().ok()?;
+        if matches!(entry.name(), "." | "..") {
+            continue;
+        }
+
+        // The parser splits the name off by whitespace, so a name with
+        // leading spaces -- or a symlink arrow inside one -- can be cut in
+        // the wrong place. A name that is not what the line ends with is a
+        // name this cannot vouch for, and `remotefs-ftp`'s stricter parser
+        // gets the directory instead.
+        let tail = entry
+            .symlink()
+            .map_or_else(|| entry.name().to_owned(), |to| to.display().to_string());
+        if !line.ends_with(&tail) {
+            tracing::debug!("`LIST -a` line does not end with the name it parsed to: {line:?}");
+            return None;
+        }
+
+        files.push(convert_listed(path.join(entry.name()), &entry));
+    }
+
+    tracing::debug!("`LIST -a` of {remote} listed {} entries", files.len());
+    Some(files)
+}
+
+/// Whether a `LIST` line is `ls`'s leading block count rather than an entry.
+fn is_total_line(line: &str) -> bool {
+    line.strip_prefix("total ")
+        .is_some_and(|count| !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Stat one path with `MLST`, or `None` to fall back to the ordinary stat.
