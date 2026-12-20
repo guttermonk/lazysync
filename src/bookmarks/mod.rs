@@ -274,9 +274,16 @@ impl BookmarkStore {
     /// `home-manager switch` complaining about an unexpected file.
     ///
     /// Resolving the link first means the write lands where the user pointed
-    /// it, and where that target is read-only -- which is exactly the
-    /// declaratively-managed case -- it fails here, with a message saying so,
-    /// instead of appearing to work.
+    /// it. Where that target cannot be written -- which is exactly the
+    /// declaratively-managed case -- the failure is explained in those terms
+    /// by [`explain_write_failure`], rather than as a bare `Read-only file
+    /// system` naming a temporary file in the Nix store.
+    ///
+    /// The explanation comes from the failed write and not from a check
+    /// beforehand, because the check that used to run here was wrong on the
+    /// system it was written for: `/nix/store` has its write bits set and is
+    /// read-only by *mount*, so inspecting permissions said "writable" and
+    /// the tailored message never appeared.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
@@ -291,16 +298,6 @@ impl BookmarkStore {
             // Not a symlink, or does not exist yet.
             Err(_) => path.to_path_buf(),
         };
-
-        if target != path && is_read_only(&target) {
-            anyhow::bail!(
-                "{} is a symlink to {}, which is not writable -- your bookmarks are managed \
-                 declaratively (home-manager, or similar), so add or edit them there rather \
-                 than here",
-                path.display(),
-                target.display()
-            );
-        }
 
         // Built-in entries are lazysync's, not the user's. Writing one out
         // would put an entry in their file that a later version might define
@@ -319,10 +316,21 @@ impl BookmarkStore {
         // The temporary file goes beside the *target*, because a rename cannot
         // cross filesystems and the target may be somewhere else entirely.
         let temporary = target.with_extension("toml.tmp");
-        fs::write(&temporary, &rendered)
-            .with_context(|| format!("writing {}", temporary.display()))?;
-        fs::rename(&temporary, &target)
-            .with_context(|| format!("replacing {}", target.display()))?;
+
+        // The explanation replaces the context rather than hiding under it:
+        // `anyhow` shows only the outermost message, and "writing
+        // /nix/store/….tmp" is precisely the line that says nothing useful.
+        if let Err(e) = fs::write(&temporary, &rendered) {
+            return Err(explain_write_failure(&e, path, &target).unwrap_or_else(|| {
+                anyhow::Error::new(e).context(format!("writing {}", temporary.display()))
+            }));
+        }
+
+        if let Err(e) = fs::rename(&temporary, &target) {
+            return Err(explain_write_failure(&e, path, &target).unwrap_or_else(|| {
+                anyhow::Error::new(e).context(format!("replacing {}", target.display()))
+            }));
+        }
 
         Ok(())
     }
@@ -409,31 +417,131 @@ pub fn path() -> PathBuf {
     crate::config::config_dir().join("bookmarks.toml")
 }
 
-/// Whether a path is somewhere lazysync cannot write.
+/// Say what a failed write means, where the meaning is worth more than the
+/// error.
 ///
-/// Checked by permission rather than by looking for `/nix/store` in the path:
-/// the Nix store is the common case but not the only one, and a hard-coded
-/// path prefix would miss a read-only bind mount and would be wrong on a
-/// system where the store lives elsewhere.
-fn is_read_only(path: &Path) -> bool {
-    // A missing file is not read-only -- it is about to be created, and what
-    // matters then is the directory.
-    let Some(parent) = path.parent() else {
-        return false;
-    };
+/// `None` for anything else, so an unexpected failure keeps its own words
+/// rather than being explained away as something it is not.
+///
+/// **This replaced a check that looked at permission bits**, which did not
+/// work where it was most needed. The declaratively-managed case is a config
+/// file symlinked into the Nix store, and `/nix/store` is mode 1775 -- write
+/// bits set for its owner and group, and read-only because it is *mounted*
+/// `ro`. `Permissions::readonly` reports the bits, so it answered "writable",
+/// the tailored message never appeared, and the save failed with a bare
+/// `Read-only file system` naming a `.tmp` path in the store.
+///
+/// The bits were never going to be enough. They say nothing about a read-only
+/// mount, nothing about a directory owned by somebody else, and nothing about
+/// an ACL. The write itself answers all three, so the write is what gets
+/// asked -- and `ErrorKind::ReadOnlyFilesystem` and `PermissionDenied` are
+/// precise about which it was.
+fn explain_write_failure(
+    error: &std::io::Error,
+    path: &Path,
+    target: &Path,
+) -> Option<anyhow::Error> {
+    use std::io::ErrorKind;
 
-    match std::fs::metadata(parent) {
-        Ok(metadata) => metadata.permissions().readonly(),
-        // Cannot tell. Treated as writable so the attempt goes ahead and
-        // reports whatever the real failure turns out to be, rather than
-        // refusing on a guess.
-        Err(_) => false,
+    if !matches!(
+        error.kind(),
+        ErrorKind::ReadOnlyFilesystem | ErrorKind::PermissionDenied
+    ) {
+        return None;
     }
+
+    // A symlink pointing somewhere unwritable is the declarative case:
+    // home-manager and friends link the config file into the store.
+    if target != path {
+        return Some(anyhow::anyhow!(
+            "{} is a symlink to {}, which cannot be written to ({error}) -- your bookmarks are \
+             managed declaratively (home-manager, or similar), so add or edit them there rather \
+             than here",
+            path.display(),
+            target.display()
+        ));
+    }
+
+    Some(anyhow::anyhow!(
+        "{} cannot be written to ({error}). If your configuration is managed declaratively, \
+         change it there; otherwise check who owns the directory and whether it is mounted \
+         read-only",
+        path.display()
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── Explaining a failed write ────────────────────────────────────────
+
+    /// The case that got away. On NixOS the store is mode 1775 -- its write
+    /// bits are *set* -- and read-only because it is mounted `ro`, so the
+    /// permission check this replaced returned "writable" and the explanation
+    /// never ran. The kernel is not vague about it: `EROFS`.
+    #[test]
+    fn a_read_only_mount_is_explained_even_though_the_bits_say_writable() {
+        let link = Path::new("/home/greg/.config/lazysync/bookmarks.toml");
+        let target = Path::new("/nix/store/abc-lazysync-bookmarks.toml");
+        // EROFS, which is what a write into a read-only mount returns.
+        let error = std::io::Error::from_raw_os_error(30);
+        assert_eq!(error.kind(), std::io::ErrorKind::ReadOnlyFilesystem);
+
+        let message = explain_write_failure(&error, link, target)
+            .expect("a read-only filesystem is worth explaining")
+            .to_string();
+
+        assert!(
+            message.contains("declaratively"),
+            "it has to point at where the file is really managed: {message}"
+        );
+        assert!(
+            message.contains("/nix/store/abc-lazysync-bookmarks.toml"),
+            "and name the target, not just the link: {message}"
+        );
+    }
+
+    /// Permission denied gets the same treatment -- a directory owned by
+    /// somebody else is the other half of "cannot write here", and the bits
+    /// did not catch that either.
+    #[test]
+    fn permission_denied_is_explained_too() {
+        let path = Path::new("/etc/lazysync/bookmarks.toml");
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+
+        let message = explain_write_failure(&error, path, path)
+            .expect("permission denied is worth explaining")
+            .to_string();
+
+        assert!(
+            message.contains("/etc/lazysync/bookmarks.toml"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("symlink"),
+            "nothing was a symlink here: {message}"
+        );
+    }
+
+    /// Anything else keeps its own words. A disk that filled up is not a
+    /// declaratively-managed config file, and saying so would send somebody
+    /// to edit a Nix expression over a full partition.
+    #[test]
+    fn an_unrelated_failure_is_not_explained_away() {
+        let path = Path::new("/home/greg/.config/lazysync/bookmarks.toml");
+        for kind in [
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            let error = std::io::Error::from(kind);
+            assert!(
+                explain_write_failure(&error, path, path).is_none(),
+                "{kind:?} should keep its own message"
+            );
+        }
+    }
 
     fn sftp(name: &str, host: &str) -> Bookmark {
         let mut target = Target::new(Protocol::Sftp, host);
