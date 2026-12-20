@@ -3914,12 +3914,12 @@ impl App {
         }
 
         let name = row.name.clone();
-        for index in 0..2 {
-            let target = self.panes[index].path().join(&name);
-            if self.panes[index].has_dir(&target) {
-                self.panes[index].navigate_to(target);
+        for pane in &mut self.panes {
+            let target = pane.path().join(&name);
+            if pane.has_dir(&target) {
+                pane.navigate_to(target);
             } else {
-                self.panes[index].ghost_at(target);
+                pane.ghost_at(target);
             }
         }
 
