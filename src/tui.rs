@@ -519,6 +519,14 @@ fn handle(
                 return Ok(());
             };
 
+            // The finished report says "any key to return to the browser",
+            // so it is answered before the keymap rather than through it: a
+            // key nothing binds is still a key. See
+            // `App::dismiss_finished_transfer`.
+            if app.dismiss_finished_transfer() {
+                return Ok(());
+            }
+
             let mode = app.mode();
             match dispatcher.key(mode, &app.keymaps, key) {
                 Dispatch::Act(action) => act(terminal, app, action)?,

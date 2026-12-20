@@ -2770,20 +2770,42 @@ impl App {
             .is_some_and(|t| !t.is_finished() && t.state() != TransferState::Paused)
     }
 
+    /// Dismiss the finished transfer's report, if that is what is on screen.
+    ///
+    /// `true` when the keystroke was spent doing it. Called with the *raw*
+    /// key, before the keymap gets a look, because the screen says "any key
+    /// to return to the browser" and has to mean it. Routed through the
+    /// keymap it meant "any key bound in queue mode", which is why `esc`
+    /// worked and `space` and `enter` did nothing at all -- a dead screen
+    /// with no way out that the text on it would tell you about.
+    pub fn dismiss_finished_transfer(&mut self) -> bool {
+        if self.mode() != Mode::Queue {
+            return false;
+        }
+
+        // No transfer with the queue on screen is a state that should not
+        // happen; returning to the browser is the way out of it either way.
+        if self.transfer.as_ref().is_some_and(|t| !t.is_finished()) {
+            return false;
+        }
+
+        self.transfer = None;
+        self.screen = Screen::Browser;
+        true
+    }
+
     /// The progress screen's keys.
     fn handle_queue(&mut self, action: Action) {
+        // Also reached by a bound key -- `esc`, `p`, a motion -- arriving on
+        // a report that is already finished.
+        if self.dismiss_finished_transfer() {
+            return;
+        }
+
         let Some(transfer) = &mut self.transfer else {
             self.screen = Screen::Browser;
             return;
         };
-
-        // Once it is done, any key returns to the browser -- the screen is a
-        // report at that point, not a control panel.
-        if transfer.is_finished() {
-            self.transfer = None;
-            self.screen = Screen::Browser;
-            return;
-        }
 
         match action {
             Action::TogglePause => transfer.toggle_pause(),

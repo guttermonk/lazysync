@@ -58,6 +58,14 @@ impl Harness {
     }
 
     fn key(&mut self, key: ModifiedKey) {
+        // Mirrors `tui::main_loop`: the finished report is answered before
+        // the keymap, because it promises "any key" and a key nothing binds
+        // is still a key.
+        if self.app.dismiss_finished_transfer() {
+            self.sync_pending();
+            return;
+        }
+
         let mode = self.app.mode();
 
         match self.dispatcher.key(mode, &self.app.keymaps, key) {
@@ -400,4 +408,51 @@ fn the_harness_stays_in_its_temp_directory() {
     let h = Harness::new();
     assert!(h.app.panes[0].path().starts_with(h.dir.path()));
     assert!(h.app.panes[1].path().starts_with(h.dir.path()));
+}
+
+// ── The finished report ──────────────────────────────────────────────────
+
+/// The reported bug: the screen says "any key to return to the browser",
+/// and only `esc` returned.
+///
+/// Keys reached the screen through the queue keymap, which binds `esc`, `p`,
+/// `?` and the motions -- so "any key" meant "any key that happens to be
+/// bound here", and space and enter did nothing at all. A screen whose only
+/// instruction does not work is a screen you are stuck on.
+#[test]
+fn any_key_really_does_dismiss_the_finished_report() {
+    use lazysync::sync::{
+        plan::Plan,
+        safety::DeletePolicy,
+        transfer::{Settings, Transfer},
+    };
+
+    for key in [
+        ModifiedKey::plain(Key::Char(' ')),
+        ModifiedKey::plain(Key::Enter),
+        ModifiedKey::plain(Key::Char('x')),
+        ModifiedKey::plain(Key::Esc),
+    ] {
+        let mut h = Harness::new();
+
+        // An empty plan finishes on its first step, which is all this needs:
+        // the report, not the transfer, is what is being tested.
+        h.app.transfer = Some(Transfer::new(
+            Plan::default(),
+            Settings::transient(DeletePolicy::Remove),
+        ));
+        h.app.screen = Screen::Transfer;
+        while h.app.transfer_is_active() {
+            h.app.step_transfer();
+        }
+
+        h.key(key);
+
+        assert_eq!(
+            h.app.screen,
+            Screen::Browser,
+            "{key:?} left the report on screen"
+        );
+        assert!(h.app.transfer.is_none(), "{key:?} kept the finished report");
+    }
 }
