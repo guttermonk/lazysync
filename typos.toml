@@ -5,3 +5,14 @@ ratatui = "ratatui"
 ser = "ser"
 # An RFC 4648 base64 test vector ("", "f", "fo", "foo", ...), not "of".
 fo = "fo"
+# RFC 3659's `perm` fact, as a server sends it: `perm=fle` is a directory you
+# may rename, list and enter. Real protocol output, quoted verbatim in the
+# MLSD tests -- correcting it would make them test something nothing sends.
+fle = "fle"
+# The misspelling a caret test exists to repair: `exmple.com` becomes
+# `example.com` by inserting one character in the middle, which is the whole
+# point of the test.
+exmple = "exmple"
+# A hint truncated mid-word, quoted to show why a long label is not shortened
+# into a useless one. The cut is the example.
+delet = "delet"
