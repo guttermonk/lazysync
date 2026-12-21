@@ -177,22 +177,22 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect, hits: &mut HitMap) {
     let rows: Vec<Row<'_>> = visible
         .iter()
         .zip(&paths)
-        .enumerate()
-        .map(|(index, ((_, bookmark), (local, remote)))| {
+        .map(|((_, bookmark), (local, remote))| {
             let local = shorten_path(local, local_width);
             let remote = shorten_path(remote, remote_width);
 
-            // Bold on every row except the one under the cursor. Bold on
-            // *all* of them says nothing, and with `cursor = "bold"` it says
-            // less than nothing: the selected row is drawn bold too, so the
-            // name that should stand out looked like every other name. The
-            // cursor keeps the emphasis; the rest of the list keeps the
-            // weight.
-            let name_style = if index == selected {
-                Style::default().fg(palette.fg)
-            } else {
-                Style::default().fg(palette.fg).add_modifier(Modifier::BOLD)
-            };
+            // No weight of its own. Emphasis on this screen belongs to the
+            // cursor and to nothing else: `cursor = "bold"` bolds the row it
+            // is on, so the selected name is the bold one and the rest are
+            // plain.
+            //
+            // Setting it per row cannot work, and the attempt is worth
+            // recording. The highlight style is *patched over* the cells, so
+            // bold added there cannot be taken away here -- a name marked
+            // plain because it was selected came back bold anyway, and every
+            // row looked identical again. The row style decides; the cell
+            // only gets to not fight it.
+            let name_style = Style::default().fg(palette.fg);
 
             Row::new(vec![
                 Cell::from(Line::from(Span::styled(bookmark.name.clone(), name_style))),

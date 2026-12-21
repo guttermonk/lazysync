@@ -34,6 +34,12 @@ struct Harness {
 impl Harness {
     /// An app on the bookmark screen, with `bookmarks` already saved.
     fn new(bookmarks: &[Bookmark]) -> Self {
+        Self::with_config(bookmarks, Config::default())
+    }
+
+    /// The same, for a test that needs a particular setting -- how the
+    /// cursor is drawn, say, which decides what the list looks like.
+    fn with_config(bookmarks: &[Bookmark], config: Config) -> Self {
         let guard = CONFIG_DIR.lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::tempdir().unwrap();
 
@@ -49,7 +55,7 @@ impl Harness {
         store.save_default().unwrap();
 
         let here = dir.path().to_path_buf();
-        let mut app = App::new(Config::default(), here.clone(), here).unwrap();
+        let mut app = App::new(config, here.clone(), here).unwrap();
         app.start_on_bookmarks();
 
         Self {
@@ -894,11 +900,17 @@ fn the_columns_say_what_they_are() {
 /// under the cursor looked like all the others. The cursor keeps the
 /// emphasis, and the rest of the list keeps the weight.
 #[test]
-fn the_selected_name_is_the_one_that_is_not_bold() {
-    let mut h = Harness::new(&[
-        with_paths("first-connection", "/srv/one"),
-        with_paths("second-connection", "/srv/two"),
-    ]);
+fn only_the_selected_name_is_bold() {
+    let mut config = Config::default();
+    config.theme.cursor = lazysync::config::theme::CursorMark::Bold;
+
+    let mut h = Harness::with_config(
+        &[
+            with_paths("first-connection", "/srv/one"),
+            with_paths("second-connection", "/srv/two"),
+        ],
+        config,
+    );
 
     let bold_at = |screen: &[(String, String)], needle: &str| {
         screen
@@ -913,17 +925,43 @@ fn the_selected_name_is_the_one_that_is_not_bold() {
 
     let screen = render(&mut h, 100);
     assert!(
-        !bold_at(&screen, "first-connection"),
-        "the cursor starts on the first row, which must not be bold"
+        bold_at(&screen, "first-connection"),
+        "the cursor starts on the first row, which is the bold one"
     );
     assert!(
-        bold_at(&screen, "second-connection"),
-        "every other name is bold"
+        !bold_at(&screen, "second-connection"),
+        "and no other name is bold"
     );
 
     // And it follows the cursor rather than being fixed to the first row.
     h.press("j");
     let screen = render(&mut h, 100);
-    assert!(bold_at(&screen, "first-connection"));
-    assert!(!bold_at(&screen, "second-connection"));
+    assert!(!bold_at(&screen, "first-connection"));
+    assert!(bold_at(&screen, "second-connection"));
+}
+
+/// The bold comes from the cursor, not from the row -- so with the default
+/// `cursor = "fill"`, which repaints instead of emboldening, no name is bold
+/// at all. This is what made the first attempt at the rule unfixable from
+/// here: the highlight style is patched over the cells, so a row cannot
+/// opt out of what the cursor adds.
+#[test]
+fn with_a_filled_cursor_no_name_is_bold() {
+    let mut h = Harness::new(&[
+        with_paths("first-connection", "/srv/one"),
+        with_paths("second-connection", "/srv/two"),
+    ]);
+
+    let screen = render(&mut h, 100);
+    for name in ["first-connection", "second-connection"] {
+        let (line, bold) = screen
+            .iter()
+            .find(|(line, _)| line.contains(name))
+            .unwrap_or_else(|| panic!("{name:?} is not on screen"));
+        let at = line.find(name).unwrap();
+        assert!(
+            !bold[at..at + name.len()].contains('B'),
+            "{name:?} should not be bold under a filled cursor"
+        );
+    }
 }
