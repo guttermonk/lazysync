@@ -5,11 +5,17 @@
 //! would mean wrapping sync calls in `spawn_blocking` and getting async's
 //! complexity without its benefit.
 //!
-//! Responsiveness comes from the transfer queue stepping a chunk at a time on
-//! the main loop, not from a worker thread -- the panes own these values, and
-//! `Vfs` is `Send` but not `Sync`, so handing one to a thread would mean the
-//! browser losing its backend for the duration of every sync. See
-//! `sync::transfer`.
+//! Responsiveness during a *transfer* comes from the queue stepping a chunk at
+//! a time on the main loop rather than from a worker thread, which is what
+//! makes the progress bar move and `esc` work -- see `sync::transfer`.
+//!
+//! A *listing* cannot be stepped that way: it is one call that returns a whole
+//! directory, and over a network it can take as long as the server likes or
+//! never return at all. So that one operation does go to a worker thread, and
+//! the pane hands its whole backend over for the duration -- `Vfs` is `Send`
+//! but not `Sync`, so lending is the only way to do it. The pane is left
+//! unable to do anything else meanwhile, which is a real cost and the reason
+//! this is not how everything works. `browser::pane` has the arrangement.
 //!
 //! Every backend is allowed to be missing capabilities -- S3 has no mtime of
 //! its own, FTP has no mode bits -- so [`Capabilities`] is part of the trait
@@ -111,6 +117,42 @@ impl WriteMetadata {
     }
 }
 
+/// How a backend writes a path out.
+///
+/// Split from the live connection because a pane has to keep drawing its own
+/// title while its backend is away on a worker thread listing something --
+/// see [`crate::browser::pane::Parked`]. Every backend's answer here is a
+/// function of where it is connected and of nothing else, so a copy of it is
+/// as good as the connection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Naming {
+    /// The path by itself, as a local filesystem has it.
+    Plain,
+    /// `box:/srv/www` -- the host in front, the path unchanged, so that two
+    /// panes both showing `/srv/www` cannot be mistaken for each other.
+    Host(String),
+    /// `gdrive:Documents` -- an rclone remote, whose names have no filesystem
+    /// root. The leading slash has to go: `gdrive:/Documents` names a
+    /// different thing from `gdrive:Documents`.
+    Remote(String),
+}
+
+impl Naming {
+    /// Write `path` out.
+    pub fn display(&self, path: &Path) -> String {
+        match self {
+            Self::Plain => path.display().to_string(),
+            Self::Host(host) => format!("{host}:{}", path.display()),
+            Self::Remote(remote) => {
+                format!(
+                    "{remote}:{}",
+                    path.to_string_lossy().trim_start_matches('/')
+                )
+            }
+        }
+    }
+}
+
 /// What a backend can and cannot do.
 ///
 /// Carried alongside listings so the planner can decide how to compare files
@@ -178,9 +220,17 @@ pub trait Vfs: Send {
         Ok(())
     }
 
-    /// How this location is displayed: `/home/greg/proj`, or
-    /// `sftp://host/srv/www`.
-    fn display_path(&self, path: &Path) -> String;
+    /// How this backend writes a path out.
+    ///
+    /// A value rather than a formatting method, so that a pane can go on
+    /// naming where it is while the backend itself is elsewhere -- which is
+    /// what makes a listing on a worker thread possible at all.
+    fn naming(&self) -> Naming;
+
+    /// How this location is displayed: `/home/greg/proj`, or `box:/srv/www`.
+    fn display_path(&self, path: &Path) -> String {
+        self.naming().display(path)
+    }
 
     fn capabilities(&self) -> Capabilities;
 

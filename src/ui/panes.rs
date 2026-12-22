@@ -253,6 +253,20 @@ fn placeholder(pane: &Pane, width: u16) -> Option<String> {
             )
         )),
         PaneState::Failed(message) => Some(format!("  {message}")),
+        // The rows underneath belong to the directory we have *left*, so they
+        // must not be shown: acting on one would act on a path that is no
+        // longer what the pane is standing on.
+        PaneState::Listing => Some(format!(
+            "  Listing {}...\n\n  The server has not answered yet. lazysync is still drawing, \
+             and `q` still quits.",
+            shorten_path(
+                &pane.listing_progress().map_or_else(
+                    || pane.path().display().to_string(),
+                    |(path, _)| path.display().to_string()
+                ),
+                room
+            )
+        )),
         PaneState::Listed if pane.is_empty() => Some("  (empty)".to_string()),
         PaneState::Listed => None,
     }

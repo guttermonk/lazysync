@@ -38,7 +38,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{
-    Capabilities, Entry, EntryKind, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
+    Capabilities, Entry, EntryKind, Naming, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
 };
 
 /// `rclone`'s exit code for "directory not found".
@@ -215,8 +215,10 @@ impl Vfs for RcloneFs {
         "rclone"
     }
 
-    fn display_path(&self, path: &Path) -> String {
-        self.spec(path)
+    fn naming(&self) -> Naming {
+        // The same form `spec` builds, which is how rclone itself names the
+        // place -- there is no second way to write it that would be clearer.
+        Naming::Remote(self.remote.clone())
     }
 
     fn capabilities(&self) -> Capabilities {

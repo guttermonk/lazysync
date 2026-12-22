@@ -25,12 +25,24 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
 };
 
 use lazysync::{
+    config::Connection,
     connection::{Protocol, Secret, Target},
     vfs::{ftp, EntryKind, Vfs, VfsError},
 };
+
+/// The stall timeout a real session runs with.
+///
+/// Taken from the default config rather than written out here, so these tests
+/// exercise the sockets as the application actually configures them -- a
+/// timeout that stopped being applied would otherwise go unnoticed, since
+/// every one of these servers answers immediately.
+fn timeout() -> Option<Duration> {
+    Connection::default().timeout()
+}
 
 /// A running fixture, torn down on drop.
 struct Server {
@@ -126,7 +138,7 @@ impl Server {
     }
 
     fn open(&self) -> lazysync::vfs::RemoteAdapter {
-        ftp::open(&self.target(), Some(&self.secret())).expect("open an FTP session")
+        ftp::open(&self.target(), Some(&self.secret()), timeout()).expect("open an FTP session")
     }
 
     /// A session against the pre-RFC-3659 server, or `None` to skip.
@@ -138,7 +150,9 @@ impl Server {
 
         let mut target = self.target();
         target.port = Some(port);
-        Some(ftp::open(&target, Some(&self.secret())).expect("open a legacy FTP session"))
+        Some(
+            ftp::open(&target, Some(&self.secret()), timeout()).expect("open a legacy FTP session"),
+        )
     }
 
     /// The server confines the login to its served directory, so every path
@@ -300,7 +314,11 @@ fn creating_a_remote_directory_works() {
 fn a_bad_password_reports_an_authentication_failure() {
     let server = server!();
 
-    match ftp::open(&server.target(), Some(&Secret::new("not-the-password"))) {
+    match ftp::open(
+        &server.target(),
+        Some(&Secret::new("not-the-password")),
+        timeout(),
+    ) {
         Err(VfsError::AuthFailed(_)) => {}
         Err(other) => panic!("expected AuthFailed, got {other}"),
         Ok(_) => panic!("a password the server does not accept must not authenticate"),
@@ -789,7 +807,7 @@ fn an_untrusted_ftps_certificate_is_refused() {
     target.protocol = Protocol::Ftps;
     target.port = Some(tls_port);
 
-    match ftp::open(&target, Some(&server.secret())) {
+    match ftp::open(&target, Some(&server.secret()), timeout()) {
         Ok(_) => panic!(
             "a certificate signed by nobody was accepted -- `ftps://` would then be a claim \
              lazysync cannot back"
@@ -836,7 +854,7 @@ fn ftps_against_a_plaintext_server_does_not_fall_back() {
     target.port = Some(server.port);
 
     assert!(
-        ftp::open(&target, Some(&server.secret())).is_err(),
+        ftp::open(&target, Some(&server.secret()), timeout()).is_err(),
         "an `ftps://` connection that completes without TLS is the one outcome that must \
          never happen quietly"
     );
@@ -851,7 +869,7 @@ fn an_unreachable_host_fails_rather_than_hanging() {
     target.port = Some(1);
 
     let started = std::time::Instant::now();
-    let result = ftp::open(&target, None);
+    let result = ftp::open(&target, None, timeout());
 
     assert!(result.is_err(), "nothing is listening on port 1");
     assert!(
@@ -926,3 +944,204 @@ fn closing_a_live_connection_asks_first() {
 // lazysync exits -- see tests/sftp.rs, where the fetch and the cleanup are
 // both asserted, and src/app.rs `local_copy_for` for why the lifetime is
 // what it is.
+
+// ── The hang ─────────────────────────────────────────────────────────────
+
+/// A server that answers every command and then goes silent on the data
+/// connection.
+///
+/// This is the exact shape of the failure that used to freeze lazysync until
+/// the process was killed. Nothing about it looks broken: the control channel
+/// is polite, `PASV` names a port, the data connection is *accepted* -- so the
+/// TCP handshake completes and the client has no reason to suspect anything --
+/// and then not one byte is ever sent on it. A blocking read on that socket,
+/// with no timeout, never returns.
+///
+/// A firewall that drops a passive port range while leaving port 21 alone
+/// behaves this way, and so does an FTPS server that will not negotiate TLS on
+/// its data channel.
+fn deaf_data_server() -> u16 {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        thread,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a mock server");
+    let port = listener.local_addr().unwrap().port();
+
+    thread::spawn(move || {
+        let Ok((control, _)) = listener.accept() else {
+            return;
+        };
+        let mut out = control.try_clone().expect("clone the control socket");
+        let mut lines = BufReader::new(control);
+
+        fn say(out: &mut TcpStream, line: &str) {
+            let _ = write!(out, "{line}\r\n");
+            let _ = out.flush();
+        }
+
+        say(&mut out, "220 deaf-data mock ready");
+
+        // Held open deliberately. Dropping either would close the data
+        // connection, and a closed connection is an honest end-of-listing --
+        // the whole point here is one that stays open and says nothing.
+        let mut pending: Option<TcpListener> = None;
+        let mut accepted: Vec<TcpStream> = Vec::new();
+
+        let mut line = String::new();
+        while lines.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let command = line.trim_end().to_uppercase();
+            line.clear();
+
+            match command.split_whitespace().next().unwrap_or_default() {
+                "USER" => say(&mut out, "331 password please"),
+                "PASS" => say(&mut out, "230 logged in"),
+                // MLSD advertised, so the listing takes the same route it
+                // takes against the server this was reported from.
+                "FEAT" => say(&mut out, "211-Features\r\n MLSD\r\n211 End"),
+                "TYPE" | "OPTS" | "ABOR" => say(&mut out, "200 ok"),
+                "PWD" => say(&mut out, "257 \"/\" is the current directory"),
+                "QUIT" => {
+                    say(&mut out, "221 goodbye");
+                    return;
+                }
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").expect("bind a data port");
+                    let assigned = data.local_addr().unwrap().port();
+                    pending = Some(data);
+                    say(
+                        &mut out,
+                        &format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})",
+                            assigned >> 8,
+                            assigned & 0xff
+                        ),
+                    );
+                }
+                "MLSD" | "LIST" | "NLST" => {
+                    say(&mut out, "150 here it comes");
+                    // Accept and hold. No listing, no close, no `226`.
+                    if let Some(data) = pending.take() {
+                        if let Ok((stream, _)) = data.accept() {
+                            accepted.push(stream);
+                        }
+                    }
+                }
+                _ => say(&mut out, "502 not implemented"),
+            }
+        }
+    });
+
+    port
+}
+
+/// The regression test for the freeze: a listing against a server that has
+/// stopped talking has to **end**.
+///
+/// The assertion that matters is the elapsed time. Without a timeout on the
+/// data socket this test does not fail -- it hangs for ever, which is exactly
+/// what the application did, and is why the bound is checked rather than just
+/// the error.
+#[test]
+fn a_listing_against_a_silent_data_channel_gives_up_instead_of_hanging() {
+    let stall = Duration::from_millis(400);
+
+    let mut target = Target::new(Protocol::Ftp, "127.0.0.1");
+    target.port = Some(deaf_data_server());
+    target.username = Some("anyone".into());
+
+    // Connecting is fine: nothing in it touches the data channel.
+    let mut fs = ftp::open(&target, Some(&Secret::new("anything")), Some(stall))
+        .expect("the control channel answers normally");
+
+    let started = std::time::Instant::now();
+    let listed = fs.list(Path::new("/"));
+    let elapsed = started.elapsed();
+
+    assert!(
+        listed.is_err(),
+        "a server that sent no listing must not be reported as an empty directory"
+    );
+
+    // The lower bound keeps this test honest. An error returned faster than
+    // one stall window did not come from the data channel going quiet -- it
+    // came from the mock being wrong about something -- and a test that
+    // passes for the wrong reason would not notice the timeout being removed.
+    assert!(
+        elapsed >= stall,
+        "the listing failed in {elapsed:?}, before the data channel could stall; \
+         this test is no longer exercising the hang"
+    );
+
+    // Generous, because lazysync tries MLSD and then falls back to LIST, and
+    // each attempt is entitled to its own stall window. What is being pinned
+    // is that the total is bounded at all.
+    assert!(
+        elapsed < stall * 20,
+        "the listing took {elapsed:?}; a bounded wait is the whole point"
+    );
+}
+
+/// And the same server must not wedge the *application*: the pane hands the
+/// backend to a worker thread, so the wait happens off the thread that draws.
+///
+/// Pinned here rather than in `browser::pane`'s unit tests because this is the
+/// real backend against a real socket -- the unit tests use a gate, which
+/// proves the mechanism but not that this particular hang goes through it.
+#[test]
+fn a_pane_over_a_silent_server_keeps_drawing_while_it_waits() {
+    use lazysync::{
+        browser::{Pane, PaneState},
+        config::Config,
+        vfs::Vfs,
+    };
+
+    let stall = Duration::from_millis(400);
+
+    let mut target = Target::new(Protocol::Ftp, "127.0.0.1");
+    target.port = Some(deaf_data_server());
+    target.username = Some("anyone".into());
+
+    let fs = ftp::open(&target, Some(&Secret::new("anything")), Some(stall))
+        .expect("the control channel answers normally");
+
+    // `Pane::new` lists inline, which is safe before there is a screen; that
+    // first listing is the one that eats the stall window.
+    let mut pane = Pane::new(
+        Box::new(fs) as Box<dyn Vfs>,
+        PathBuf::from("/"),
+        &Config::default(),
+    );
+
+    pane.request_reload();
+    let started = std::time::Instant::now();
+    pane.begin_reload();
+    let returned = started.elapsed();
+
+    assert!(
+        pane.is_listing(),
+        "the backend should be out at the server, not blocking here"
+    );
+    assert_eq!(pane.state, PaneState::Listing);
+    assert!(
+        returned < stall / 2,
+        "starting the listing took {returned:?}; it is supposed to hand off and return"
+    );
+
+    // The pane still has to be drawable while the backend is away: the title
+    // asks for both of these on every frame.
+    assert_eq!(pane.vfs.scheme(), "ftp");
+    assert_eq!(pane.vfs.display_path(Path::new("/www")), "127.0.0.1:/www");
+
+    while !pane.collect_reload() {
+        std::thread::yield_now();
+    }
+
+    assert!(
+        matches!(pane.state, PaneState::Failed(_)),
+        "the listing ended in a reported failure, not in silence: {:?}",
+        pane.state
+    );
+}

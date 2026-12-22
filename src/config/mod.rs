@@ -360,6 +360,26 @@ pub struct Connection {
     /// reopened behind your back, and says so instead -- see
     /// `App::reconnect`.
     pub auto_reconnect: bool,
+
+    /// Seconds a remote socket may go silent before it is called dead; 0
+    /// waits for ever.
+    ///
+    /// Not the time an operation is allowed to take -- it is how long a read
+    /// or a write may make *no progress at all*. A transfer that keeps
+    /// delivering bytes never trips it however long it runs.
+    ///
+    /// This is the setting that stops a hang. FTP negotiates a second
+    /// connection for every listing and every transfer, and a server can
+    /// accept that connection and then never speak on it: the TCP handshake
+    /// completes, so the client has no reason to think anything is wrong, and
+    /// a blocking read on it waits for ever. A firewall that drops the data
+    /// port while leaving the control port alone produces exactly this, and
+    /// so does an FTPS server whose data channel will not negotiate TLS.
+    ///
+    /// 30 seconds by default, which is long enough for a congested
+    /// intercontinental link to answer and short enough that a wedged one
+    /// reports while you are still looking at it.
+    pub timeout_secs: u64,
 }
 
 impl Default for Connection {
@@ -367,6 +387,7 @@ impl Default for Connection {
         Self {
             keepalive_secs: 60,
             auto_reconnect: true,
+            timeout_secs: 30,
         }
     }
 }
@@ -378,6 +399,15 @@ impl Connection {
             None
         } else {
             Some(Duration::from_secs(self.keepalive_secs))
+        }
+    }
+
+    /// The stall timeout, or `None` to wait for ever.
+    pub const fn timeout(&self) -> Option<Duration> {
+        if self.timeout_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.timeout_secs))
         }
     }
 }

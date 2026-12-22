@@ -664,8 +664,8 @@ mod tests {
         fn scheme(&self) -> &str {
             "pretend-sftp"
         }
-        fn display_path(&self, path: &Path) -> String {
-            self.0.display_path(path)
+        fn naming(&self) -> crate::vfs::Naming {
+            self.0.naming()
         }
         fn capabilities(&self) -> crate::vfs::Capabilities {
             crate::vfs::Capabilities {

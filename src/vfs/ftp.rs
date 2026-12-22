@@ -44,8 +44,23 @@
 //! get TLS or an error. Certificates are verified against the webpki root
 //! store with no accept-invalid-certs escape hatch: an FTPS session that
 //! trusts anything is worse than a plaintext one, because it looks safe.
+//!
+//! **Every socket gets a stall timeout**, which is the one thing standing
+//! between a sulking server and a hang that lasts until the process is
+//! killed. The data connection is the dangerous one: `PASV` names a port, the
+//! client connects to it, the handshake completes -- and then the server says
+//! nothing, for ever. Nothing in that sequence looks like a failure, so a
+//! blocking read on it simply never returns. A firewall that drops the
+//! passive port range while leaving port 21 alone produces it, and so does an
+//! FTPS server that will not negotiate TLS on the data channel. See
+//! [`passive_socket`] for where the timeout is fitted, and
+//! `config::Connection::timeout_secs` for the knob.
 
-use std::path::{Path, PathBuf};
+use std::{
+    net::{SocketAddr, TcpStream},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use remotefs::{
     fs::{FileType, Metadata, UnixPex},
@@ -53,6 +68,7 @@ use remotefs::{
 };
 use remotefs_ftp::FtpFs;
 use suppaftp::list::{File as ListedFile, ListParser, PosixPexQuery};
+use suppaftp::{FtpError, FtpResult};
 
 use super::{
     remote::{self, RemoteAdapter},
@@ -60,8 +76,31 @@ use super::{
 };
 use crate::connection::{Protocol, Secret, Target};
 
+/// How much longer than a data socket the control connection may go silent.
+///
+/// The control channel is where the completion reply lands *after* a transfer
+/// has finished, and a server can take a long time over it: a large upload to
+/// shared hosting is followed by an fsync, a quota recalculation and often a
+/// virus scan before `226` comes back. Timing that read out would report a
+/// transfer that in fact succeeded as having failed, which is the worst
+/// outcome available -- strictly worse than waiting.
+///
+/// So the data channel gets the configured timeout and the control channel
+/// gets four times it. Both are still finite, which is what matters: a
+/// genuinely dead control connection is also a hang, and it is the one the
+/// keepalive would otherwise sit on for ever.
+const CONTROL_TIMEOUT_FACTOR: u32 = 4;
+
 /// Connect to an FTP or FTPS server.
-pub fn open(target: &Target, secret: Option<&Secret>) -> Result<RemoteAdapter, VfsError> {
+///
+/// `timeout` is how long any one socket may go silent before the operation on
+/// it fails; `None` waits for ever, which is what FTP does by default and the
+/// reason a frozen data channel used to freeze the application with it.
+pub fn open(
+    target: &Target,
+    secret: Option<&Secret>,
+    timeout: Option<Duration>,
+) -> Result<RemoteAdapter, VfsError> {
     if !matches!(target.protocol, Protocol::Ftp | Protocol::Ftps) {
         return Err(VfsError::Unsupported(format!(
             "{} is not an FTP protocol",
@@ -89,6 +128,14 @@ pub fn open(target: &Target, secret: Option<&Secret>) -> Result<RemoteAdapter, V
     // the client, which fails behind almost any NAT or firewall.
     client = client.passive_mode();
 
+    // Build the data socket ourselves, so it can be given a timeout before a
+    // single byte goes over it. suppaftp's own builder is a plain
+    // `TcpStream::connect` with no deadline of any kind, and the stream it
+    // returns is what every listing and every transfer then reads from.
+    if let Some(timeout) = timeout {
+        client = client.passive_stream_builder(move |address| passive_socket(address, timeout));
+    }
+
     if matches!(target.protocol, Protocol::Ftps) {
         // Explicit FTPS: `AUTH TLS` on the ordinary port, verified against the
         // webpki root store. No accept-invalid-certs escape hatch is exposed
@@ -101,6 +148,13 @@ pub fn open(target: &Target, secret: Option<&Secret>) -> Result<RemoteAdapter, V
     // `pwd`, and `stream()` -- the only route to one -- needs a live client,
     // which the adapter has already boxed behind `dyn`.
     connect(&mut client, target)?;
+
+    // The control socket exists only once the session is open, so its timeout
+    // cannot be part of the builder above. Under TLS this still reaches the
+    // `TcpStream` underneath, which is the one that blocks.
+    if let Some(timeout) = timeout {
+        set_control_timeout(&mut client, timeout * CONTROL_TIMEOUT_FACTOR);
+    }
 
     // FTP has a working directory, and a login usually lands in the account's
     // own. Asking for it means `ftp://host` opens somewhere useful rather than
@@ -436,6 +490,57 @@ fn unix_mode(entry: &ListedFile) -> UnixPex {
     )
 }
 
+/// Connect a passive data socket, with a deadline on every part of it.
+///
+/// Three separate timeouts, because a passive connection has three separate
+/// ways to stall and the default for all of them is "wait":
+///
+/// * the connect, for a `PASV` port nothing is listening on -- an unanswered
+///   SYN otherwise takes the kernel's own retry budget to give up on, which
+///   on Linux is a shade over two minutes;
+/// * the read, for the server that accepts and then says nothing, which is
+///   the failure this whole function exists for;
+/// * the write, for the one that accepts and then stops reading, which is how
+///   an upload wedges rather than a listing.
+///
+/// These are *stall* timeouts, not deadlines on the transfer: each applies to
+/// a single read or write, so a file that keeps moving can take all day.
+fn passive_socket(address: SocketAddr, timeout: Duration) -> FtpResult<TcpStream> {
+    let socket =
+        TcpStream::connect_timeout(&address, timeout).map_err(FtpError::ConnectionError)?;
+    socket
+        .set_read_timeout(Some(timeout))
+        .map_err(FtpError::ConnectionError)?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(FtpError::ConnectionError)?;
+    Ok(socket)
+}
+
+/// Put a stall timeout on the control connection.
+///
+/// Best-effort: a socket that refuses `setsockopt` is still a usable session,
+/// and refusing to connect over it would trade a rare hang for a certain
+/// failure. The attempt is logged so the absence is not silent.
+fn set_control_timeout(client: &mut FtpFs, timeout: Duration) {
+    let Some(stream) = client.stream() else {
+        return;
+    };
+
+    // Scoped: `get_ref` holds the control channel's lock for as long as the
+    // guard lives, and everything after this wants to send a command.
+    let applied = {
+        let socket = stream.get_ref();
+        socket
+            .set_read_timeout(Some(timeout))
+            .and_then(|()| socket.set_write_timeout(Some(timeout)))
+    };
+
+    if let Err(e) = applied {
+        tracing::debug!("the control socket would not take a {timeout:?} timeout: {e}");
+    }
+}
+
 /// Open the session.
 ///
 /// Split out so the error carries the host, which `remotefs`'s own message
@@ -532,7 +637,24 @@ mod tests {
     #[test]
     fn a_non_ftp_protocol_is_refused() {
         let target = Target::new(Protocol::Sftp, "box");
-        assert!(matches!(open(&target, None), Err(VfsError::Unsupported(_))));
+        assert!(matches!(
+            open(&target, None, None),
+            Err(VfsError::Unsupported(_))
+        ));
+    }
+
+    /// The control channel must not be held to the data channel's deadline.
+    ///
+    /// A `226` arriving late is a slow server finishing an upload, not a dead
+    /// socket, and failing it would report a transfer that worked as one that
+    /// did not. The factor is what keeps the two apart, so it is pinned.
+    #[test]
+    fn the_control_channel_waits_longer_than_the_data_channel() {
+        let data = Duration::from_secs(30);
+        let control = data * CONTROL_TIMEOUT_FACTOR;
+
+        assert!(control > data, "a late completion reply is not a hang");
+        assert_eq!(control, Duration::from_secs(120));
     }
 
     /// The honest admission, pinned: if this ever flips to `true` without the

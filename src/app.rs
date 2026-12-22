@@ -1253,7 +1253,8 @@ impl App {
             // is not in rclone.conf.
             rclone::RcloneFs::open(&target.host).map(|fs| Box::new(fs) as Box<dyn Vfs>)
         } else {
-            ftp::open(&target, secret).map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            ftp::open(&target, secret, self.config.connection.timeout())
+                .map(|fs| Box::new(fs) as Box<dyn Vfs>)
         };
 
         match opened {
@@ -1544,7 +1545,7 @@ impl App {
             }
             Action::Refresh => {
                 for pane in &mut self.panes {
-                    pane.reload();
+                    pane.request_reload();
                 }
                 self.status = "reloaded".into();
             }
@@ -2710,7 +2711,7 @@ impl App {
         // local-to-local sync the source directory may have had a partial
         // file written next to it.
         for pane in &mut self.panes {
-            pane.reload();
+            pane.request_reload();
         }
 
         // Record what a bisync achieved, so the next run can tell a creation
@@ -2768,6 +2769,62 @@ impl App {
         self.transfer
             .as_ref()
             .is_some_and(|t| !t.is_finished() && t.state() != TransferState::Paused)
+    }
+
+    // ── Listings ─────────────────────────────────────────────────────────
+
+    /// Start any listing that has been asked for.
+    ///
+    /// Called from the main loop between keystrokes, which is the one place
+    /// where no operation is part-way through: a pane with a session lends
+    /// its backend to a worker thread here, and until it is back the pane
+    /// cannot do anything else. See `browser::pane`.
+    pub fn begin_listings(&mut self) {
+        // Never while a transfer is running. The queue is stepping through
+        // these same backends a chunk per frame, and lending one out from
+        // under it would fail the transfer rather than delay it. The request
+        // keeps until the transfer is done, which is when the panes wanted
+        // re-reading anyway.
+        if self.transfer_is_active() {
+            return;
+        }
+
+        for pane in &mut self.panes {
+            pane.begin_reload();
+        }
+    }
+
+    /// Whether a pane's backend is out on a worker thread.
+    pub fn listing_in_flight(&self) -> bool {
+        self.panes.iter().any(Pane::is_listing)
+    }
+
+    /// Take back whatever has come home. `true` once every pane is whole.
+    pub fn collect_listings(&mut self) -> bool {
+        let mut whole = true;
+        for pane in &mut self.panes {
+            // `&=` rather than `&&`, which short circuits: every pane has to
+            // be polled on every pass, and stopping at the first one still
+            // out would leave the other's answer sitting in its channel.
+            whole &= pane.collect_reload();
+        }
+        whole
+    }
+
+    /// What to say while a listing is out.
+    ///
+    /// The elapsed time only appears once there is some: a listing that
+    /// answers in 80ms should not flash a stopwatch, and one that has been
+    /// going for half a minute should say so rather than look stuck.
+    pub fn listing_status(&self) -> Option<String> {
+        let (path, elapsed) = self.panes.iter().find_map(Pane::listing_progress)?;
+
+        let waited = elapsed.as_secs();
+        Some(if waited == 0 {
+            format!("listing {}...", path.display())
+        } else {
+            format!("listing {}... {waited}s", path.display())
+        })
     }
 
     /// Dismiss the finished transfer's report, if that is what is on screen.
@@ -3175,7 +3232,8 @@ impl App {
         } else if matches!(target.protocol, Protocol::Rclone) {
             rclone::RcloneFs::open(&target.host).map(|fs| Box::new(fs) as Box<dyn Vfs>)
         } else {
-            ftp::open(&target, secret.as_ref()).map(|fs| Box::new(fs) as Box<dyn Vfs>)
+            ftp::open(&target, secret.as_ref(), self.config.connection.timeout())
+                .map(|fs| Box::new(fs) as Box<dyn Vfs>)
         };
 
         let fs = opened.map_err(|e| format!("could not reopen {}: {e}", bookmark.name))?;
@@ -3185,7 +3243,7 @@ impl App {
         // start at the top of a freshly listed directory, which is the one
         // thing a reconnect nobody asked for must not do.
         self.panes[pane].replace_vfs(fs);
-        self.panes[pane].reload();
+        self.panes[pane].request_reload();
         self.keepalive_at = Some(Instant::now());
 
         Ok(bookmark.name)
@@ -3327,7 +3385,7 @@ impl App {
         }
 
         self.panes[pane].clear_marks();
-        self.panes[pane].reload();
+        self.panes[pane].request_reload();
         self.after_pane_changed(pane);
 
         if failed.is_empty() {
@@ -3420,8 +3478,7 @@ impl App {
             .write_from(&path, &metadata, &mut empty)
         {
             Ok(_) => {
-                self.panes[pane].reload();
-                self.panes[pane].select_name(name);
+                self.panes[pane].request_reload_selecting(name);
                 self.after_pane_changed(pane);
                 self.status = format!("created {name}");
                 self.status_kind = StatusKind::Answer;
@@ -3451,8 +3508,7 @@ impl App {
 
         match self.panes[pane].vfs.create_dir(&path) {
             Ok(()) => {
-                self.panes[pane].reload();
-                self.panes[pane].select_name(name);
+                self.panes[pane].request_reload_selecting(name);
                 self.after_pane_changed(pane);
                 self.status = format!("created {name}/");
                 self.status_kind = StatusKind::Answer;
@@ -3495,8 +3551,7 @@ impl App {
             .rename(&root.join(from), &root.join(to))
         {
             Ok(()) => {
-                self.panes[pane].reload();
-                self.panes[pane].select_name(to);
+                self.panes[pane].request_reload_selecting(to);
                 self.after_pane_changed(pane);
                 self.status = format!("renamed to {to}");
                 self.status_kind = StatusKind::Answer;
@@ -3529,8 +3584,7 @@ impl App {
 
         match self.panes[pane].vfs.set_mode(&path, mode) {
             Ok(()) => {
-                self.panes[pane].reload();
-                self.panes[pane].select_name(name);
+                self.panes[pane].request_reload_selecting(name);
                 self.status = format!("{name} is now {mode:03o}");
                 self.status_kind = StatusKind::Answer;
             }
@@ -3734,7 +3788,7 @@ impl App {
             // The pane still reloads, because the size and mtime on screen
             // are now stale.
             let pane = self.focus;
-            self.panes[pane].reload();
+            self.panes[pane].request_reload();
             return Ok(if after == request.before {
                 "unchanged".into()
             } else {
@@ -3778,8 +3832,7 @@ impl App {
             .write_from(&origin.path, &metadata, &mut file)
             .map_err(|e| format!("could not upload {}: {e}", origin.name))?;
 
-        self.panes[origin.pane].reload();
-        self.panes[origin.pane].select_name(&origin.name);
+        self.panes[origin.pane].request_reload_selecting(&origin.name);
 
         Ok(format!("uploaded {}", origin.name))
     }

@@ -106,6 +106,14 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// on `write`.
 const TICK: Duration = Duration::from_millis(80);
 
+/// How long the loop blocks for input per pass while a listing is out.
+///
+/// It is a *block*, not a sleep: input wakes it immediately, so the only
+/// thing this bounds is how long a listing can be finished without the
+/// screen noticing. Ten frames a second is more than enough for a seconds
+/// counter and keeps an idle wait off the CPU entirely.
+const LISTING_POLL: Duration = Duration::from_millis(100);
+
 /// Shows a tree walk's progress on the status row, and lets it be stopped.
 ///
 /// **Why this writes escape sequences instead of rendering a frame.** The
@@ -341,6 +349,14 @@ fn main_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> Resu
     let mut clicks = Clicks::default();
 
     while !app.should_quit {
+        // Any reload that was asked for is started here, before the draw, so
+        // a pane that has moved shows that it is listing rather than one
+        // stale frame of the directory it has already left. Between
+        // keystrokes is also the only safe moment for it: a pane with a
+        // session lends its backend out to do this, and nothing else may be
+        // part-way through using it.
+        app.begin_listings();
+
         terminal.draw(|frame| ui::draw(frame, app))?;
 
         // A transfer in flight is driven here, a chunk per frame. That is what
@@ -355,6 +371,25 @@ fn main_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> Resu
             while event::poll(Duration::ZERO)? {
                 handle(terminal, app, &mut dispatcher, &mut clicks, event::read()?)?;
             }
+            continue;
+        }
+
+        // A listing out at a server is pumped the same way, and for the same
+        // reason: the draw above is what keeps the screen alive while a
+        // directory takes its time. The pane's backend is genuinely on
+        // another thread for the duration, so nothing but quitting is
+        // accepted -- see `browser::pane` for why that is the honest answer
+        // rather than a cautious one.
+        if app.listing_in_flight() {
+            // Blocking rather than `Duration::ZERO`: there is no work to do
+            // between answers, and spinning on an empty channel would burn a
+            // core for as long as the server felt like being quiet.
+            if event::poll(LISTING_POLL)? {
+                if let Some(event) = quit_only(app, &mut dispatcher, event::read()?) {
+                    tracing::debug!("{event:?} ignored: a listing is in flight");
+                }
+            }
+            app.collect_listings();
             continue;
         }
 
@@ -501,6 +536,34 @@ fn act(terminal: &mut DefaultTerminal, app: &mut App, action: Action) -> Result<
     }
 
     Ok(())
+}
+
+/// Accept nothing but quitting, while a pane's backend is away listening to a
+/// server that has stopped talking.
+///
+/// Quitting is the one thing that must still work: a listing can last as long
+/// as `connection.timeout_secs`, and being told to wait that out with no way
+/// to leave is the complaint this whole arrangement exists to answer. It goes
+/// through the keymap rather than looking for a literal `q`, so a rebound quit
+/// still quits.
+///
+/// Everything else is swallowed and handed back for the log. Acting on it
+/// would mean reaching for a backend that is not there, and queueing it would
+/// mean a keystroke landing on a directory the user can no longer see.
+fn quit_only(app: &mut App, dispatcher: &mut Dispatcher, raw: Event) -> Option<Event> {
+    let Event::Key(key) = raw else {
+        return Some(raw);
+    };
+
+    let pressed = ModifiedKey::from_event(key)?;
+
+    match dispatcher.key(app.mode(), &app.keymaps, pressed) {
+        Dispatch::Act(Action::Quit) => {
+            app.should_quit = true;
+            None
+        }
+        _ => Some(Event::Key(key)),
+    }
 }
 
 fn handle(
@@ -650,6 +713,47 @@ mod tests {
 
         assert!(!clicks.register(LEFT, start));
         assert!(!clicks.register(RIGHT, start + Duration::from_millis(50)));
+    }
+
+    fn app() -> App {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_path_buf();
+        App::new(crate::config::Config::default(), here.clone(), here).unwrap()
+    }
+
+    fn press(key: char) -> Event {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+        Event::Key(KeyEvent::from(KeyCode::Char(key)))
+    }
+
+    /// The way out while a listing is wedged. A server that has stopped
+    /// talking holds the pane's backend for up to `timeout_secs`, and being
+    /// told to wait that out with no way to leave is the complaint the whole
+    /// arrangement answers.
+    #[test]
+    fn quitting_still_works_while_a_listing_is_out() {
+        let mut app = app();
+        let mut dispatcher = Dispatcher::new(app.config.chord_timeout());
+
+        assert!(quit_only(&mut app, &mut dispatcher, press('q')).is_none());
+        assert!(app.should_quit);
+    }
+
+    /// Everything else is handed back rather than acted on: the backend is on
+    /// another thread, so `j` has nothing to move over and `d` has nothing to
+    /// delete with.
+    #[test]
+    fn other_keys_are_refused_while_a_listing_is_out() {
+        let mut app = app();
+        let mut dispatcher = Dispatcher::new(app.config.chord_timeout());
+
+        for key in ['j', 'k', 'l', 'h', 'n'] {
+            assert!(
+                quit_only(&mut app, &mut dispatcher, press(key)).is_some(),
+                "{key} should have been refused"
+            );
+            assert!(!app.should_quit, "{key} is not a quit");
+        }
     }
 
     fn spinner() -> ScanSpinner {

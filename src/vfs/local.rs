@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-    Capabilities, Entry, EntryKind, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
+    Capabilities, Entry, EntryKind, Naming, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
 };
 
 /// The machine lazysync is running on.
@@ -49,8 +49,8 @@ impl Vfs for LocalFs {
         "local"
     }
 
-    fn display_path(&self, path: &Path) -> String {
-        path.display().to_string()
+    fn naming(&self) -> Naming {
+        Naming::Plain
     }
 
     fn capabilities(&self) -> Capabilities {

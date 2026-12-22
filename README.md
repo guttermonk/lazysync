@@ -494,6 +494,7 @@ chmod, search — and the password window.
 [connection]
 keepalive_secs = 60    # 0 turns it off
 auto_reconnect = true
+timeout_secs = 30      # 0 waits for ever
 ```
 
 A remote pane doing nothing gets one `stat` a minute, which is comfortably
@@ -511,6 +512,29 @@ keyring. A password typed once and deliberately not stored cannot be
 replayed, and a password box appearing from a timer while you were reading
 something else is worse than a message — so that case says so and leaves
 reopening to you.
+
+**A server that stops talking is given `timeout_secs` to start again**, and is
+then reported rather than waited on. The timeout is a limit on *silence*, not
+on how long an operation may take: a transfer that keeps delivering bytes can
+run all day.
+
+It matters most over FTP, which negotiates a second connection for every
+listing and every transfer. A server can accept that connection and then never
+speak on it — the handshake completes, so nothing looks wrong — and a read on
+it waits for ever. A firewall that drops the passive port range while leaving
+port 21 alone does exactly this, and so does an FTPS server whose data channel
+will not negotiate TLS. The control connection is held to a more generous
+multiple of the same figure, because a `226` arriving late is a slow server
+finishing an upload rather than a dead socket, and failing it would report a
+transfer that worked as one that did not.
+
+**And a listing no longer happens on the thread that draws.** A pane with a
+live session hands its backend to a worker thread, shows that it is listing,
+and the screen goes on repainting — so a slow directory is something you watch
+rather than something that freezes the application, and `q` still quits while
+you wait. The rest of the keyboard is ignored until the backend is back, since
+it is genuinely on another thread. A local pane skips all of this: `read_dir`
+cannot hang on a network.
 
 Host keys are verified against `~/.ssh/known_hosts` before any credential is
 sent, because `remotefs-ssh`'s libssh2 backend does not check them at all. A

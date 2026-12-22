@@ -1,13 +1,36 @@
 //! One side of the browser.
+//!
+//! **A listing over a network does not happen on the thread that draws.** A
+//! directory listing is the one routine operation that can take an unbounded
+//! amount of time: it opens a second connection, and a server is free to
+//! accept that connection and then say nothing at all. Called inline, that is
+//! an application that stops repainting, stops reading the keyboard, and
+//! cannot even be quit -- which is exactly what it did.
+//!
+//! So a pane with a live session *lends its backend out*: [`Pane::begin_reload`]
+//! moves the `Box<dyn Vfs>` onto a worker thread, leaves a [`Parked`]
+//! stand-in behind so the pane can still say where it is, and the main loop
+//! goes on drawing until [`Pane::collect_reload`] takes the backend back. A
+//! local pane does none of this -- `read_dir` cannot hang on a network, and a
+//! thread per keystroke to save nothing is a bad trade.
+//!
+//! The lending is why the main loop accepts nothing but quitting while a
+//! listing is out: the backend is genuinely elsewhere, and `Parked` answers
+//! every request for it with an error rather than pretending. The window is
+//! bounded by `config::Connection::timeout_secs`, after which the listing
+//! comes back as a failure instead of never coming back at all.
 
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
 };
 
 use crate::{
     config::{Config, SortKey, SortSpec},
-    vfs::{Entry, Vfs, VfsError},
+    vfs::{Capabilities, Entry, Naming, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata},
 };
 
 /// What a pane is currently showing.
@@ -15,6 +38,11 @@ use crate::{
 pub enum PaneState {
     /// A real directory listing.
     Listed,
+    /// A listing is out at the server and has not come back yet.
+    ///
+    /// Only a pane with a session is ever in this state, and only while the
+    /// main loop is pumping it.
+    Listing,
     /// Synchronized browsing followed the other pane to a path that does not
     /// exist here.
     ///
@@ -26,6 +54,35 @@ pub enum PaneState {
     Ghost,
     /// The listing failed for a reason worth reporting.
     Failed(String),
+}
+
+/// A reload that has been asked for and not yet started.
+///
+/// Reloads are requested from deep inside `App` -- after a delete, after a
+/// rename, after a transfer -- where there is no terminal to draw with and no
+/// way to wait for anything. So the request is recorded and the main loop
+/// performs it, the same way an edit request is handed over.
+#[derive(Debug, Default)]
+struct Reload {
+    /// An entry to put the cursor on once the listing lands.
+    ///
+    /// The point of doing this *after* rather than before: the thing you just
+    /// created or renamed is not in the listing on screen, so selecting it by
+    /// name has to wait for the listing that has it.
+    select: Option<String>,
+}
+
+/// What a worker sends home: the backend it borrowed, and what it found.
+type Listed = (Box<dyn Vfs>, Result<Vec<Entry>, VfsError>);
+
+/// A listing out on a worker thread, with the backend it took with it.
+struct Inflight {
+    /// The backend coming home, and what it found.
+    answer: mpsc::Receiver<Listed>,
+    /// What is being listed, for the line that says so on screen.
+    path: PathBuf,
+    select: Option<String>,
+    since: Instant,
 }
 
 /// One side of the dual-pane browser.
@@ -49,6 +106,11 @@ pub struct Pane {
 
     /// Marked entries, by name within the current directory.
     marks: HashSet<String>,
+
+    /// A reload asked for but not yet started.
+    pending: Option<Reload>,
+    /// A listing the worker thread still has.
+    inflight: Option<Inflight>,
 
     /// The anchor synchronized browsing measures relative paths from.
     pub sync_root: PathBuf,
@@ -83,6 +145,8 @@ impl Pane {
             cursor: 0,
             scroll: 0,
             marks: HashSet::new(),
+            pending: None,
+            inflight: None,
             show_hidden: config.show_hidden,
             sort: config.sort,
             dirs_first: config.dirs_first,
@@ -127,7 +191,12 @@ impl Pane {
 
     // ── Listing ──────────────────────────────────────────────────────────
 
-    /// Re-read the current directory.
+    /// Re-read the current directory, here and now.
+    ///
+    /// **Blocks for as long as the backend takes.** Safe at startup, where
+    /// there is no screen to freeze yet, and safe on a backend with no
+    /// session. Everything else should ask for a reload and let the main loop
+    /// run it -- see [`Self::request_reload`].
     pub fn reload(&mut self) {
         if self.ghost.is_some() {
             // Nothing to read; a ghost pane deliberately shows an empty view.
@@ -136,7 +205,191 @@ impl Pane {
             return;
         }
 
-        match self.vfs.list(&self.cwd) {
+        let found = self.vfs.list(&self.cwd);
+        self.take_listing(found);
+    }
+
+    /// Ask for a reload, to be performed by the main loop.
+    ///
+    /// Two of these before either runs is one reload: re-reading a directory
+    /// twice in a row shows the same thing the second time, and over a
+    /// network the second round trip is not free.
+    pub fn request_reload(&mut self) {
+        self.request(Reload::default());
+    }
+
+    /// Ask for a reload that puts the cursor on `name` afterwards.
+    ///
+    /// For the file operations: the file you just created or renamed should
+    /// be the one selected, and it cannot be selected until the listing that
+    /// contains it has arrived.
+    pub fn request_reload_selecting(&mut self, name: &str) {
+        self.request(Reload {
+            select: Some(name.to_string()),
+        });
+    }
+
+    fn request(&mut self, reload: Reload) {
+        if self.lists_inline() {
+            self.reload_now(reload.select.as_deref());
+            return;
+        }
+
+        match &mut self.pending {
+            // The later selection wins: it names the entry from whatever
+            // happened most recently, which is the one the user just acted on.
+            Some(existing) => {
+                if reload.select.is_some() {
+                    existing.select = reload.select;
+                }
+            }
+            None => self.pending = Some(reload),
+        }
+    }
+
+    /// Whether a reload is waiting to be started.
+    pub const fn reload_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Whether a reload can simply be performed where it is asked for.
+    ///
+    /// A ghost pane has nothing to read at all. A backend with no session is
+    /// the local filesystem or an rclone subprocess: the first cannot block
+    /// on a network, and the second is rclone's own process to give up on
+    /// rather than a socket lazysync is holding open. Deferring either would
+    /// cost a frame and buy nothing, and it would break the guarantee that a
+    /// local pane is current the moment it is told to reload.
+    fn lists_inline(&self) -> bool {
+        self.ghost.is_some() || !self.vfs.has_session()
+    }
+
+    fn reload_now(&mut self, select: Option<&str>) {
+        self.reload();
+        if let Some(name) = select {
+            self.select_name(name);
+        }
+    }
+
+    /// Whether the backend is away on a worker thread.
+    pub const fn is_listing(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    /// What is being listed and for how long, for the line that says so.
+    pub fn listing_progress(&self) -> Option<(&Path, Duration)> {
+        self.inflight
+            .as_ref()
+            .map(|flight| (flight.path.as_path(), flight.since.elapsed()))
+    }
+
+    /// Start the pending reload.
+    ///
+    /// A pane with a live session hands its backend to a worker thread and
+    /// leaves a [`Parked`] stand-in in its place; the caller must then pump
+    /// [`Self::collect_reload`] until the backend is back. Anything else --
+    /// a ghost pane with nothing to read, or a backend with no session that
+    /// cannot block on a network -- is listed on the spot, because a thread
+    /// and a frame of latency to save nothing is a bad trade.
+    ///
+    /// **Only the main loop should call this**, and only where nothing else
+    /// is part-way through using the pane: for as long as the listing is out,
+    /// every operation on this pane's backend fails.
+    pub fn begin_reload(&mut self) {
+        let Some(reload) = self.pending.take() else {
+            return;
+        };
+
+        // Defensive: `request` already lists these inline, but the backend
+        // could have been swapped by a reconnect in between.
+        if self.lists_inline() {
+            self.reload_now(reload.select.as_deref());
+            return;
+        }
+
+        // Where the cursor is, before the rows it names go. `rebuild_view`
+        // restores a selection by name and cannot do that from a view that has
+        // been emptied, so without this a plain refresh of a remote pane would
+        // throw the cursor back to the top. An explicit request wins: it names
+        // the entry that whatever just happened was about.
+        let select = reload
+            .select
+            .or_else(|| self.selected().map(|entry| entry.name.clone()));
+
+        // The rows on screen describe a directory this pane has already left,
+        // or a state of it that is being re-read. Either way they must go: a
+        // keystroke that landed on one would act on a path the pane is no
+        // longer standing on.
+        self.all.clear();
+        self.rebuild_view();
+
+        let (answer, receiver) = mpsc::channel();
+        let path = self.cwd.clone();
+        let listing = path.clone();
+
+        let parked = Parked::standing_in_for(self.vfs.as_ref());
+        let mut vfs = std::mem::replace(&mut self.vfs, Box::new(parked));
+
+        // Detached rather than joined, which is the entire point: nothing
+        // waits for it. If the receiving end has gone -- lazysync is quitting,
+        // or the pane was rebuilt under it -- the send fails and the thread
+        // drops the backend, closing a session nobody is listening to, which
+        // is the right end for it.
+        thread::spawn(move || {
+            let found = vfs.list(&listing);
+            let _ = answer.send((vfs, found));
+        });
+
+        self.state = PaneState::Listing;
+        self.inflight = Some(Inflight {
+            answer: receiver,
+            path,
+            select,
+            since: Instant::now(),
+        });
+    }
+
+    /// Take the backend back if the listing has landed.
+    ///
+    /// `true` once the pane is whole again, however the listing ended; the
+    /// caller keeps drawing while it is `false`.
+    pub fn collect_reload(&mut self) -> bool {
+        let Some(flight) = self.inflight.take() else {
+            return true;
+        };
+
+        match flight.answer.try_recv() {
+            Ok((vfs, found)) => {
+                self.vfs = vfs;
+                self.take_listing(found);
+                if let Some(name) = &flight.select {
+                    self.select_name(name);
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.inflight = Some(flight);
+                false
+            }
+            // The worker dropped its end without sending, which takes a panic
+            // inside the backend. The backend is gone with it, so the pane is
+            // left holding the stand-in: say so rather than wait for a message
+            // that is not coming, and let a reconnect be the way out.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.all.clear();
+                self.state = PaneState::Failed(format!(
+                    "listing {} did not come back; reconnect to use this pane",
+                    flight.path.display()
+                ));
+                self.rebuild_view();
+                true
+            }
+        }
+    }
+
+    /// Put a finished listing on screen, however it turned out.
+    fn take_listing(&mut self, found: Result<Vec<Entry>, VfsError>) {
+        match found {
             Ok(entries) => {
                 self.all = entries;
                 self.state = PaneState::Listed;
@@ -191,13 +444,29 @@ impl Pane {
     // ── Navigation ───────────────────────────────────────────────────────
 
     /// Go to a real directory, clearing any ghost state.
+    ///
+    /// The listing it needs is *requested*, not waited for: over a network
+    /// this is the call that used to stop the application dead. A pane whose
+    /// backend has a session is therefore briefly in [`PaneState::Listing`]
+    /// with no entries, which callers that want to act on the new contents
+    /// have to allow for -- see [`Self::parent`], which asks for its cursor
+    /// placement to happen afterwards rather than doing it now.
     pub fn navigate_to(&mut self, path: PathBuf) {
+        self.go_to(path, None);
+    }
+
+    /// Go somewhere, naming what the cursor should land on when it is listed.
+    fn go_to(&mut self, path: PathBuf, select: Option<&str>) {
         self.cwd = path;
         self.ghost = None;
         self.marks.clear();
         self.cursor = 0;
         self.scroll = 0;
-        self.reload();
+
+        match select {
+            Some(name) => self.request_reload_selecting(name),
+            None => self.request_reload(),
+        }
     }
 
     /// Stand on a path that does not exist on this side.
@@ -233,16 +502,15 @@ impl Pane {
             return None;
         }
 
-        self.navigate_to(parent.clone());
-
-        // Put the cursor on the directory we came out of, the way every file
-        // manager does -- without it, `h` then `l` does not return you where
-        // you were.
-        if let Some(name) = current.file_name().and_then(|n| n.to_str()) {
-            if let Some(index) = self.view.iter().position(|e| e.name == name) {
-                self.cursor = index;
-            }
-        }
+        // The cursor lands on the directory we came out of, the way every
+        // file manager does -- without it, `h` then `l` does not return you
+        // where you were. Named as part of the navigation rather than set
+        // afterwards, because over a network the listing that has the name in
+        // it has not arrived yet.
+        self.go_to(
+            parent.clone(),
+            current.file_name().and_then(|name| name.to_str()),
+        );
 
         Some(parent)
     }
@@ -281,6 +549,11 @@ impl Pane {
     /// placed to report what a failed listing means.
     pub fn replace_vfs(&mut self, vfs: Box<dyn Vfs>) {
         self.vfs = vfs;
+
+        // Anything a previous backend was still listing belongs to a session
+        // that no longer exists. Letting it land would install the dead
+        // connection over the live one.
+        self.inflight = None;
     }
 
     /// Put the cursor on the entry called `name`, if it is in the listing.
@@ -417,9 +690,172 @@ impl Pane {
     }
 }
 
+/// The backend's seat while the backend itself is out listing.
+///
+/// A pane cannot simply be without a backend for the duration: it has to go
+/// on drawing, and drawing asks what scheme it is, how to write its path out
+/// and whether the thing has permission bits. None of those need the
+/// connection -- they are facts about *where* it is connected -- so they are
+/// copied in here and answered from the copy.
+///
+/// Everything that would need the actual connection fails instead. That is
+/// the honest answer rather than a defensive one: the connection is on
+/// another thread, and the main loop accepts nothing but quitting until it is
+/// back, so a real operation reaching this is a bug in the pumping rather
+/// than something a user can provoke.
+pub struct Parked {
+    scheme: String,
+    naming: Naming,
+    capabilities: Capabilities,
+    has_session: bool,
+    root: PathBuf,
+}
+
+impl Parked {
+    /// Copy the facts a pane needs off the backend being lent out.
+    fn standing_in_for(vfs: &dyn Vfs) -> Self {
+        Self {
+            scheme: vfs.scheme().to_string(),
+            naming: vfs.naming(),
+            capabilities: vfs.capabilities(),
+            has_session: vfs.has_session(),
+            root: vfs.root(),
+        }
+    }
+
+    /// The refusal every operation gets.
+    fn busy<T>(&self, doing: String) -> Result<T, VfsError> {
+        Err(VfsError::Protocol {
+            context: doing,
+            message: "the connection is away reading a directory listing".into(),
+        })
+    }
+}
+
+impl Vfs for Parked {
+    fn scheme(&self) -> &str {
+        &self.scheme
+    }
+
+    fn naming(&self) -> Naming {
+        self.naming.clone()
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        self.capabilities
+    }
+
+    /// The real answer, not `false`: the session exists, it is merely
+    /// elsewhere. A pane that reported otherwise would be taken for a local
+    /// one, which is a question asked in several places by exactly this.
+    fn has_session(&self) -> bool {
+        self.has_session
+    }
+
+    fn keepalive(&mut self, path: &Path) -> Result<(), VfsError> {
+        // Not an error: a connection in the middle of a listing has just
+        // proved it is alive, and reporting a failure here would have the
+        // application try to reconnect a session that is working.
+        let _ = path;
+        Ok(())
+    }
+
+    fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+        self.busy(format!("listing {}", path.display()))
+    }
+
+    /// `false`, because the signature has nowhere to put a reason. Nothing
+    /// should be asking: synchronized browsing runs between keystrokes, and
+    /// no keystroke is accepted while a listing is out.
+    fn is_dir(&mut self, path: &Path) -> bool {
+        tracing::warn!(
+            "asked whether {} is a directory while parked",
+            path.display()
+        );
+        false
+    }
+
+    fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.busy(format!("creating {}", path.display()))
+    }
+
+    fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+        self.busy(format!("reading {}", path.display()))
+    }
+
+    fn read_into(
+        &mut self,
+        path: &Path,
+        dest: &mut (dyn std::io::Write + Send),
+    ) -> Result<u64, VfsError> {
+        let _ = dest;
+        self.busy(format!("reading {}", path.display()))
+    }
+
+    fn open_read(&mut self, path: &Path, offset: u64) -> Result<Box<dyn ReadHandle>, VfsError> {
+        let _ = offset;
+        self.busy(format!("reading {}", path.display()))
+    }
+
+    fn open_write(
+        &mut self,
+        path: &Path,
+        metadata: &WriteMetadata,
+        append: bool,
+    ) -> Result<Box<dyn WriteHandle>, VfsError> {
+        let _ = (metadata, append);
+        self.busy(format!("writing {}", path.display()))
+    }
+
+    fn write_from(
+        &mut self,
+        path: &Path,
+        metadata: &WriteMetadata,
+        src: &mut (dyn std::io::Read + Send),
+    ) -> Result<u64, VfsError> {
+        let _ = (metadata, src);
+        self.busy(format!("writing {}", path.display()))
+    }
+
+    fn set_times(&mut self, path: &Path, metadata: &WriteMetadata) -> Result<(), VfsError> {
+        let _ = metadata;
+        self.busy(format!("stamping {}", path.display()))
+    }
+
+    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), VfsError> {
+        let _ = mode;
+        self.busy(format!("changing the mode of {}", path.display()))
+    }
+
+    fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.busy(format!("deleting {}", path.display()))
+    }
+
+    fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.busy(format!("deleting {}", path.display()))
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        self.busy(format!("renaming {} to {}", from.display(), to.display()))
+    }
+
+    /// `None`, which makes delegation unavailable rather than wrong. A plan
+    /// cannot be built while a listing is out anyway.
+    fn home(&mut self) -> Option<PathBuf> {
+        None
+    }
+
+    fn root(&self) -> PathBuf {
+        self.root.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::{
+        fs,
+        sync::{Arc, Condvar, Mutex},
+    };
 
     use tempfile::{tempdir, TempDir};
 
@@ -450,6 +886,302 @@ mod tests {
             &Config::default(),
         );
         (dir, pane)
+    }
+
+    /// A backend that behaves like a remote one: it has a session, and its
+    /// listings take exactly as long as the test says they do.
+    ///
+    /// Wrapping `LocalFs` rather than inventing entries means the listing that
+    /// comes back is a real one, so a test can check the pane put it on screen
+    /// rather than only that something arrived.
+    struct Slow {
+        inner: LocalFs,
+        /// Held shut until the test lets the listing finish.
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl Slow {
+        fn new() -> (Self, Arc<(Mutex<bool>, Condvar)>) {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            (
+                Self {
+                    inner: LocalFs::new(),
+                    gate: Arc::clone(&gate),
+                },
+                gate,
+            )
+        }
+
+        /// Let a listing that is waiting on the gate through.
+        fn release(gate: &Arc<(Mutex<bool>, Condvar)>) {
+            let (lock, waiting) = &**gate;
+            *lock.lock().unwrap() = true;
+            waiting.notify_all();
+        }
+    }
+
+    impl Vfs for Slow {
+        fn scheme(&self) -> &str {
+            "slow"
+        }
+        fn naming(&self) -> Naming {
+            Naming::Host("elsewhere".into())
+        }
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        /// The whole point of this backend: it is one that can hang.
+        fn has_session(&self) -> bool {
+            true
+        }
+        fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+            let (lock, waiting) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = waiting.wait(open).unwrap();
+            }
+            drop(open);
+            self.inner.list(path)
+        }
+        fn is_dir(&mut self, path: &Path) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.create_dir(path)
+        }
+        fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+            self.inner.stat(path)
+        }
+        fn read_into(
+            &mut self,
+            path: &Path,
+            dest: &mut (dyn std::io::Write + Send),
+        ) -> Result<u64, VfsError> {
+            self.inner.read_into(path, dest)
+        }
+        fn open_read(&mut self, path: &Path, offset: u64) -> Result<Box<dyn ReadHandle>, VfsError> {
+            self.inner.open_read(path, offset)
+        }
+        fn open_write(
+            &mut self,
+            path: &Path,
+            metadata: &WriteMetadata,
+            append: bool,
+        ) -> Result<Box<dyn WriteHandle>, VfsError> {
+            self.inner.open_write(path, metadata, append)
+        }
+        fn write_from(
+            &mut self,
+            path: &Path,
+            metadata: &WriteMetadata,
+            src: &mut (dyn std::io::Read + Send),
+        ) -> Result<u64, VfsError> {
+            self.inner.write_from(path, metadata, src)
+        }
+        fn set_times(&mut self, path: &Path, metadata: &WriteMetadata) -> Result<(), VfsError> {
+            self.inner.set_times(path, metadata)
+        }
+        fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), VfsError> {
+            self.inner.set_mode(path, mode)
+        }
+        fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.remove_file(path)
+        }
+        fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.remove_dir_all(path)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+            self.inner.rename(from, to)
+        }
+        fn home(&mut self) -> Option<PathBuf> {
+            self.inner.home()
+        }
+        fn root(&self) -> PathBuf {
+            self.inner.root()
+        }
+    }
+
+    /// A pane over the same tree as [`fixture`], but behind a backend that has
+    /// a session and will not answer until it is let go.
+    fn slow_fixture() -> (TempDir, Pane, Arc<(Mutex<bool>, Condvar)>) {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("alpha.txt"), b"a").unwrap();
+        fs::write(dir.path().join("beta.txt"), b"bb").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let (slow, gate) = Slow::new();
+
+        // Open while the gate is shut, then let the first listing -- the one
+        // `Pane::new` performs inline, before there is a screen to freeze --
+        // through, so the pane starts in a known state.
+        Slow::release(&gate);
+        let pane = Pane::new(Box::new(slow), dir.path().to_path_buf(), &Config::default());
+        *gate.0.lock().unwrap() = false;
+
+        (dir, pane, gate)
+    }
+
+    /// The bug this whole arrangement exists for: navigating a remote pane
+    /// used to call into the backend inline, so a server that stopped talking
+    /// stopped the application -- no repaint, no keyboard, no way to quit.
+    ///
+    /// What is pinned is that the navigation *returns* while the listing is
+    /// still out. If this ever blocks again, the test hangs rather than
+    /// failing, which is exactly what the application did.
+    #[test]
+    fn navigating_a_pane_with_a_session_returns_before_the_listing_does() {
+        let (dir, mut pane, gate) = slow_fixture();
+
+        pane.navigate_to(dir.path().join("sub"));
+
+        // Requested, not started: nothing reaches a server from inside a
+        // keystroke. The main loop starts it, between keystrokes, where no
+        // operation is part-way through using the pane.
+        assert!(pane.reload_pending());
+        assert!(!pane.is_listing());
+
+        pane.begin_reload();
+        assert!(pane.is_listing(), "the backend should be out at the server");
+        assert_eq!(pane.state, PaneState::Listing);
+        assert!(
+            !pane.collect_reload(),
+            "nothing has come back yet, so the pane is not whole"
+        );
+
+        Slow::release(&gate);
+
+        // The worker has to get there; `collect_reload` does not wait, which
+        // is the property under test.
+        while !pane.collect_reload() {
+            std::thread::yield_now();
+        }
+
+        assert_eq!(pane.state, PaneState::Listed);
+        assert!(!pane.is_listing());
+        assert_eq!(pane.path(), dir.path().join("sub"));
+    }
+
+    /// While the backend is away, the pane still has to be drawable: the title
+    /// asks what scheme it is and how to write its path out on every frame.
+    #[test]
+    fn a_pane_can_still_name_itself_while_its_backend_is_away() {
+        let (dir, mut pane, gate) = slow_fixture();
+
+        pane.navigate_to(dir.path().join("sub"));
+        pane.begin_reload();
+
+        assert_eq!(pane.vfs.scheme(), "slow");
+        assert_eq!(
+            pane.vfs.display_path(Path::new("/srv/www")),
+            "elsewhere:/srv/www"
+        );
+        assert!(
+            pane.vfs.has_session(),
+            "the session exists, it is elsewhere"
+        );
+
+        Slow::release(&gate);
+    }
+
+    /// And it has to refuse the work it cannot do, rather than answer for a
+    /// connection it does not have.
+    #[test]
+    fn a_parked_backend_refuses_the_work_that_needs_the_connection() {
+        let (dir, mut pane, gate) = slow_fixture();
+
+        pane.navigate_to(dir.path().join("sub"));
+        pane.begin_reload();
+
+        let refused = pane.vfs.stat(Path::new("/srv/www/index.html"));
+        assert!(
+            matches!(refused, Err(VfsError::Protocol { .. })),
+            "a parked backend must not answer for a connection it has lent out"
+        );
+
+        // Not an error: a connection part-way through a listing has just
+        // proved it is alive, and a failure here would start a reconnect.
+        assert!(pane.vfs.keepalive(Path::new("/")).is_ok());
+
+        Slow::release(&gate);
+    }
+
+    /// Leaving a directory puts the cursor on the one you came out of. Over a
+    /// network the listing that contains its name has not arrived yet, so the
+    /// placement has to survive being deferred.
+    #[test]
+    fn the_cursor_lands_on_the_entry_a_deferred_reload_was_asked_to_select() {
+        let (dir, mut pane, gate) = slow_fixture();
+
+        // Into `sub`, then back out, both over the slow backend.
+        pane.navigate_to(dir.path().join("sub"));
+        pane.begin_reload();
+        Slow::release(&gate);
+        while !pane.collect_reload() {
+            std::thread::yield_now();
+        }
+
+        *gate.0.lock().unwrap() = false;
+        pane.parent().expect("sub has a parent");
+        pane.begin_reload();
+        assert!(pane.is_listing());
+
+        Slow::release(&gate);
+        while !pane.collect_reload() {
+            std::thread::yield_now();
+        }
+
+        assert_eq!(
+            pane.selected().map(|entry| entry.name.as_str()),
+            Some("sub"),
+            "`h` then `l` has to put you back where you were"
+        );
+    }
+
+    /// A local pane keeps the old guarantee: told to reload, it has reloaded.
+    /// Deferring it would cost a frame and buy nothing, and several callers
+    /// read the listing straight afterwards.
+    #[test]
+    fn a_pane_without_a_session_lists_where_it_is_asked_to() {
+        let (dir, mut pane) = fixture();
+
+        fs::write(dir.path().join("gamma.txt"), b"g").unwrap();
+        pane.request_reload();
+
+        assert!(!pane.is_listing(), "a local listing needs no worker thread");
+        assert!(!pane.reload_pending());
+        assert!(pane.entries().iter().any(|entry| entry.name == "gamma.txt"));
+    }
+
+    /// Two reloads asked for before either runs are one listing. Over a
+    /// network the second round trip would show what the first one did.
+    #[test]
+    fn reloads_asked_for_twice_are_collapsed_into_one() {
+        let (dir, mut pane, gate) = slow_fixture();
+
+        pane.navigate_to(dir.path().join("sub"));
+        pane.begin_reload();
+        Slow::release(&gate);
+        while !pane.collect_reload() {
+            std::thread::yield_now();
+        }
+        *gate.0.lock().unwrap() = false;
+
+        pane.request_reload();
+        pane.request_reload_selecting("alpha.txt");
+        pane.request_reload();
+
+        assert!(pane.reload_pending());
+        pane.begin_reload();
+        assert!(pane.is_listing());
+
+        // One listing went out, so one answer comes back and the pane is whole
+        // again -- a second would leave `inflight` set.
+        Slow::release(&gate);
+        while !pane.collect_reload() {
+            std::thread::yield_now();
+        }
+        assert!(!pane.is_listing());
+        assert!(!pane.reload_pending());
     }
 
     #[test]

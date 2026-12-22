@@ -31,7 +31,7 @@ use remotefs::{
 use remotefs_ftp::FtpFs;
 
 use super::{
-    Capabilities, Entry, EntryKind, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
+    Capabilities, Entry, EntryKind, Naming, ReadHandle, Vfs, VfsError, WriteHandle, WriteMetadata,
 };
 use crate::connection::{Protocol, Target};
 
@@ -178,10 +178,10 @@ impl Vfs for RemoteAdapter {
         self.protocol.scheme()
     }
 
-    fn display_path(&self, path: &Path) -> String {
+    fn naming(&self) -> Naming {
         // Host plus path, so two panes showing `/srv/www` cannot be confused
         // for each other.
-        format!("{}:{}", self.target.host, path.display())
+        Naming::Host(self.target.host.clone())
     }
 
     fn capabilities(&self) -> Capabilities {

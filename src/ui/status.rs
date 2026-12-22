@@ -184,7 +184,19 @@ fn draw_line(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
     }
 
-    if !app.status.is_empty() {
+    // A listing still out at a server displaces whatever the last keystroke
+    // answered, because it is the reason the next keystroke is being ignored.
+    // Displaces rather than overwrites: `app.status` is left alone and comes
+    // back the moment the listing does, so "deleted 3 items" is not lost to
+    // the reload that followed it.
+    if let Some(note) = app.listing_status() {
+        spans.push(Span::styled(
+            format!(" {note} "),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if !app.status.is_empty() {
         // Styled by kind, like the other branch. It was plain `palette.fg`
         // here, which is the browser -- the one screen where the reported bug
         // actually happens. `sp` on two identical trees answers "nothing to
