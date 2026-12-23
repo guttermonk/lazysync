@@ -54,6 +54,28 @@ pub trait Progress {
 
     /// Called once when the walk ends, cancelled or not.
     fn finish(&mut self) {}
+
+    /// Whether this sink has written to the screen behind the renderer's
+    /// back, and so owes it a full repaint.
+    ///
+    /// **Taken, not read**: the answer is true once per debt, and the caller
+    /// settles it by repainting. A sink that returns `true` for ever would
+    /// have the screen cleared on every frame.
+    ///
+    /// This exists because a scan can be started from places that never pass
+    /// through the one function that used to clear up after it -- watch mode
+    /// steps straight off the main loop, and Enter on a file plans a sync
+    /// through an action nothing marked as blocking. A status row written
+    /// outside the renderer and never repainted leaves `planning push...` on
+    /// screen for ever, which is indistinguishable from a hang. Asking the
+    /// sink rather than the caller is what makes that impossible to forget:
+    /// whoever starts a walk, the debt is recorded by the thing that
+    /// incurred it.
+    ///
+    /// `false` by default, so a headless sink costs nothing.
+    fn take_screen_debt(&mut self) -> bool {
+        false
+    }
 }
 
 /// Reports nothing and never cancels.
