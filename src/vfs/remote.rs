@@ -171,6 +171,47 @@ impl RemoteAdapter {
             .map(|_| ())
             .map_err(|e| translate(e, "connecting"))
     }
+
+    /// Stat one path, asking the question the server will answer honestly.
+    ///
+    /// **The one place a stat is taken**, because the two ways of asking do
+    /// not see the same filesystem. `remotefs-ftp` implements `stat` by
+    /// listing the *parent* and finding the entry in it, and that listing is
+    /// a plain `LIST` -- which is `ls`, which hides dotfiles. So a `.zed`
+    /// that `MLSD` had just drawn on screen did not exist as far as a stat
+    /// was concerned, and every decision made from one was wrong about it:
+    /// `is_dir` said "not a directory", so deleting it tried `DELE` on a
+    /// directory and reported `/private/.zed does not exist` about a path in
+    /// plain sight.
+    ///
+    /// `MLST` asks about the path itself and answers for a dotfile like
+    /// anything else. It is also what keeps the stat and the listing agreeing
+    /// about timestamps, which is the other reason it exists -- see
+    /// [`super::ftp::stat_mlst`].
+    fn stat_file(&mut self, path: &Path, context: &str) -> Result<File, VfsError> {
+        // Both FTP branches, because both ways of hiding a dotfile have to be
+        // answered: `MLST` where the server has it, and a parent listing with
+        // `LIST -a` where it does not. The second is the same walk
+        // `remotefs` would do, with the one flag that makes it tell the
+        // truth.
+        let asked = match &mut self.client {
+            Client::Ftp { client, mlsd: true } => super::ftp::stat_mlst(client, path),
+            Client::Ftp {
+                client,
+                mlsd: false,
+            } => super::ftp::stat_via_list_all(client, path),
+            Client::Remote(_) => None,
+        };
+
+        if let Some(file) = asked {
+            return Ok(file);
+        }
+
+        self.client
+            .as_remote()
+            .stat(path)
+            .map_err(|e| translate(e, context))
+    }
 }
 
 impl Vfs for RemoteAdapter {
@@ -201,16 +242,10 @@ impl Vfs for RemoteAdapter {
         // A path that has gone missing is not a dead connection: somebody
         // deleted a directory on the server, which the next reload will show
         // honestly. Only the connection errors propagate.
-        match self.client.as_remote().stat(path) {
+        match self.stat_file(path, &format!("checking {}", path.display())) {
             Ok(_) => Ok(()),
-            Err(e) => {
-                let translated = translate(e, &format!("checking {}", path.display()));
-                if translated.is_not_found() {
-                    Ok(())
-                } else {
-                    Err(translated)
-                }
-            }
+            Err(e) if e.is_not_found() => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
@@ -245,7 +280,7 @@ impl Vfs for RemoteAdapter {
         // is a *directory*, because following the other pane into a path that
         // happens to be a file would show an empty listing with no
         // explanation.
-        match self.client.as_remote().stat(path) {
+        match self.stat_file(path, "is_dir") {
             Ok(file) => matches!(file.metadata.file_type, FileType::Directory),
             Err(_) => false,
         }
@@ -281,21 +316,7 @@ impl Vfs for RemoteAdapter {
     }
 
     fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
-        // `MLST` to match the listing. The two have to agree: the executor
-        // compares a stat taken now against what the plan recorded from a
-        // listing, and two commands that round timestamps differently make
-        // every unchanged file look freshly edited. See `ftp::stat_mlst`.
-        if let Client::Ftp { client, mlsd: true } = &mut self.client {
-            if let Some(file) = super::ftp::stat_mlst(client, path) {
-                return Ok(convert(&file));
-            }
-        }
-
-        let file = self
-            .client
-            .as_remote()
-            .stat(path)
-            .map_err(|e| translate(e, &format!("stat {}", path.display())))?;
+        let file = self.stat_file(path, &format!("stat {}", path.display()))?;
         Ok(convert(&file))
     }
 
@@ -421,10 +442,39 @@ impl Vfs for RemoteAdapter {
             .map_err(|e| translate(e, &format!("removing {}", path.display())))
     }
 
+    /// Delete a directory and everything in it, walked here rather than by
+    /// `remotefs`.
+    ///
+    /// Its recursion is built on `stat` and `list_dir`, and over FTP both of
+    /// those are `LIST`, which is `ls`, which hides dotfiles. That made this
+    /// wrong twice over. Asked to delete `.zed` it failed at the first step,
+    /// reporting that a directory in plain sight did not exist. Asked to
+    /// delete a directory *containing* a dotfile it would have got further
+    /// and done worse: removed every child the server was willing to admit
+    /// to, then failed on a `RMD` the server still considered non-empty,
+    /// leaving a half-emptied directory behind and an error that named the
+    /// wrong problem.
+    ///
+    /// [`Vfs::list`] and [`Vfs::stat`] already ask the questions that see
+    /// dotfiles -- `MLSD` and `MLST` -- so the walk is done against those.
     fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+        for entry in self.list(path)? {
+            let child = path.join(&entry.name);
+
+            // A symlink is removed as an entry and never followed, however it
+            // resolves: what it points at may be outside the tree being
+            // deleted, and this is a delete, so being wrong about that is not
+            // recoverable.
+            if matches!(entry.kind, EntryKind::Dir) {
+                self.remove_dir_all(&child)?;
+            } else {
+                self.remove_file(&child)?;
+            }
+        }
+
         self.client
             .as_remote()
-            .remove_dir_all(path)
+            .remove_dir(path)
             .map_err(|e| translate(e, &format!("removing {}", path.display())))
     }
 

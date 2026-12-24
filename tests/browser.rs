@@ -1315,3 +1315,107 @@ fn text_only_false_sends_everything_to_the_editor() {
         other => panic!("the opt-out should reach the editor: {other:?}"),
     }
 }
+
+/// A tree pair whose listings differ near the top, which is what made the
+/// ordinal rule visible: one extra entry on the right and every row below it
+/// pointed at something unrelated.
+///
+/// ```text
+/// left/                 right/
+///   alpha.txt             .zed.txt      <- right only, and sorts first
+///   beta.txt              alpha.txt
+///   gamma.txt             beta.txt
+///                         gamma.txt
+/// ```
+fn offset_trees() -> TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("left")).unwrap();
+    fs::create_dir_all(dir.path().join("right")).unwrap();
+
+    for name in ["alpha.txt", "beta.txt", "gamma.txt"] {
+        fs::write(dir.path().join("left").join(name), b"x").unwrap();
+        fs::write(dir.path().join("right").join(name), b"x").unwrap();
+    }
+    // Only on the right, and first in the order, so every ordinal below it is
+    // off by one.
+    fs::write(dir.path().join("right/.zed.txt"), b"x").unwrap();
+
+    dir
+}
+
+/// The report: "includes/ is selected on the left but git.repostorage/ is
+/// selected on the right". Two cursors naming different files, under a title
+/// saying both panes are on the same path.
+#[test]
+fn the_follower_lands_on_the_same_name_not_the_same_row() {
+    let dir = offset_trees();
+    let mut h = Harness::new(&dir, Config::default());
+
+    // Dotfiles shown, so the right-hand side really is one longer.
+    h.press(".");
+    h.press("S");
+    h.press("j");
+
+    let leader = h.app.panes[0]
+        .selected()
+        .expect("the leader is on a row")
+        .name
+        .clone();
+    let follower = h.app.panes[1]
+        .selected()
+        .expect("the follower is on a row")
+        .name
+        .clone();
+
+    assert_eq!(leader, "beta.txt");
+    assert_eq!(
+        follower, leader,
+        "the follower should be on the same name; by ordinal it would be on alpha.txt"
+    );
+}
+
+/// And the viewport moves with it, so the two matching rows are drawn on the
+/// same line rather than one being scrolled out of view.
+#[test]
+fn the_follower_scrolls_so_the_matched_row_lines_up() {
+    let dir = offset_trees();
+    let mut h = Harness::new(&dir, Config::default());
+
+    h.press(".");
+    h.press("S");
+    h.press("jj");
+
+    let leader = &h.app.panes[0];
+    let follower = &h.app.panes[1];
+
+    assert_eq!(
+        follower.cursor() - follower.scroll,
+        leader.cursor() - leader.scroll,
+        "the matched rows should sit the same distance into each viewport"
+    );
+}
+
+/// A name with no counterpart keeps the old behaviour rather than inventing a
+/// position for it. That is what stops this contradicting union view, which
+/// is where an asymmetry is shown honestly.
+#[test]
+fn a_name_the_other_side_lacks_falls_back_to_the_row_number() {
+    let dir = offset_trees();
+    let mut h = Harness::new(&dir, Config::default());
+
+    h.press(".");
+    h.press("S");
+    // Focus the right-hand pane and sit on `.zed.txt`, which the left lacks.
+    h.tab();
+    h.press("gg");
+
+    assert_eq!(
+        h.app.panes[1].selected().map(|entry| entry.name.as_str()),
+        Some(".zed.txt")
+    );
+    assert_eq!(
+        h.app.panes[0].cursor(),
+        0,
+        "with no name to match, the follower keeps the leader's row number"
+    );
+}

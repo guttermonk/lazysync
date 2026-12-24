@@ -54,6 +54,10 @@ struct Server {
     /// A third server with no MLSD, whose LIST hides dotfiles unless asked
     /// with `-a` -- the shape of server the fallback exists for.
     legacy_port: Option<u16>,
+    /// A fourth with MLSD *and* an `ls`-style LIST, which is what ProFTPD,
+    /// vsftpd and Pure-FTPd all do -- and the only one here that can fail
+    /// the dotfile stat tests.
+    ls_port: Option<u16>,
     user: String,
     pass: String,
     /// The directory the server exposes, on this machine's disk.
@@ -119,6 +123,9 @@ impl Server {
             legacy_port: exports
                 .get("LAZYSYNC_TEST_FTP_LEGACY_PORT")
                 .and_then(|value| value.parse().ok()),
+            ls_port: exports
+                .get("LAZYSYNC_TEST_FTP_LS_PORT")
+                .and_then(|value| value.parse().ok()),
             user: exports.get("LAZYSYNC_TEST_FTP_USER")?.clone(),
             pass: exports.get("LAZYSYNC_TEST_FTP_PASS")?.clone(),
             root: PathBuf::from(exports.get("LAZYSYNC_TEST_FTP_ROOT")?),
@@ -152,6 +159,28 @@ impl Server {
         target.port = Some(port);
         Some(
             ftp::open(&target, Some(&self.secret()), timeout()).expect("open a legacy FTP session"),
+        )
+    }
+
+    /// A session against the server that behaves like the ones in the wild:
+    /// `MLSD` for listings, `ls` for `LIST`. `None` to skip.
+    ///
+    /// Worth the extra server, because it is the only one here that can fail
+    /// the dotfile tests. The stock pyftpdlib builds its own `LIST` and puts
+    /// dotfiles in it, so against that one a client asking the wrong question
+    /// gets the right answer anyway -- which is precisely how the reported
+    /// bug survived a suite that already had dotfile coverage.
+    fn open_ls_listing(&self) -> Option<lazysync::vfs::RemoteAdapter> {
+        let Some(port) = self.ls_port else {
+            eprintln!("skipping: the ls-listing FTP server is not running");
+            return None;
+        };
+
+        let mut target = self.target();
+        target.port = Some(port);
+        Some(
+            ftp::open(&target, Some(&self.secret()), timeout())
+                .expect("open an ls-listing FTP session"),
         )
     }
 
@@ -1144,4 +1173,103 @@ fn a_pane_over_a_silent_server_keeps_drawing_while_it_waits() {
         "the listing ended in a reported failure, not in silence: {:?}",
         pane.state
     );
+}
+
+// ── Dotfiles, which `LIST` does not admit to ─────────────────────────────
+//
+// These run against the two servers that actually hide them: the one with
+// MLSD and an `ls`-style LIST, which is what ProFTPD and friends do, and the
+// pre-RFC-3659 one where `LIST -a` is the only way to ask. Against the stock
+// pyftpdlib they would pass whether or not the client asked the right
+// question, which is how this bug reached a release with dotfile tests
+// already in the suite.
+
+/// Every session that hides dotfiles from a plain `LIST`, by name.
+fn hiding_servers(server: &Server) -> Vec<(&'static str, lazysync::vfs::RemoteAdapter)> {
+    let mut sessions = Vec::new();
+    if let Some(fs) = server.open_ls_listing() {
+        sessions.push(("MLSD with an ls-style LIST", fs));
+    }
+    if let Some(fs) = server.open_legacy() {
+        sessions.push(("no MLSD, LIST -a only", fs));
+    }
+    sessions
+}
+
+/// A dotfile directory has to be recognisable as a directory.
+///
+/// `remotefs-ftp` implements `stat` by listing the *parent* and finding the
+/// entry in it, with a plain `LIST`. So `.zed` was drawn in the pane by
+/// `MLSD` and reported as absent by everything that asked about it alone --
+/// and the delete path chooses between `DELE` and `RMD` with exactly this.
+#[test]
+fn a_dotfile_directory_is_seen_as_a_directory() {
+    let server = server!();
+    std::fs::create_dir(server.root.join(".zed")).expect("make a dotfile directory");
+
+    for (which, mut fs) in hiding_servers(&server) {
+        assert!(
+            fs.is_dir(&server.remote(".zed")),
+            "{which}: a dotfile directory that is listed must not be invisible to is_dir"
+        );
+
+        let entry = fs.stat(&server.remote(".zed")).expect("stat a dotfile");
+        assert_eq!(entry.kind, EntryKind::Dir, "{which}");
+    }
+}
+
+/// And deleting it has to work.
+///
+/// The reported failure: `deleted 0, failed: .zed: removing /private/.zed
+/// does not exist`, about a directory sitting in the pane above the message.
+#[test]
+fn a_dotfile_directory_can_be_deleted() {
+    let server = server!();
+
+    for (which, mut fs) in hiding_servers(&server) {
+        let name = format!(".zed-{}", which.len());
+        std::fs::create_dir(server.root.join(&name)).expect("make it");
+        std::fs::write(server.root.join(&name).join("settings.json"), b"{}").expect("fill it");
+
+        fs.remove_dir_all(&server.remote(&name))
+            .unwrap_or_else(|e| panic!("{which}: a directory that is listed can be deleted: {e}"));
+
+        assert!(
+            !server.root.join(&name).exists(),
+            "{which}: it should be gone from the server's disk"
+        );
+    }
+}
+
+/// The worse half of the same bug: a directory whose *contents* include a
+/// dotfile.
+///
+/// `remotefs`'s recursion lists with `LIST` at every level, so it would have
+/// deleted every child the server was willing to admit to and then failed the
+/// `RMD` on a directory the server still considered non-empty -- a
+/// half-emptied directory, and an error naming the wrong problem.
+#[test]
+fn deleting_a_directory_takes_the_dotfiles_inside_it_too() {
+    let server = server!();
+
+    for (which, mut fs) in hiding_servers(&server) {
+        let name = format!("doomed-{}", which.len());
+        let root = server.root.join(&name);
+
+        std::fs::create_dir(&root).expect("make it");
+        std::fs::write(root.join(".htaccess"), b"deny from all").expect("a dotfile");
+        std::fs::write(root.join("index.html"), b"<p>hi").expect("an ordinary file");
+        std::fs::create_dir(root.join(".git")).expect("a dotfile directory");
+        std::fs::write(root.join(".git/HEAD"), b"ref:").expect("inside it");
+
+        fs.remove_dir_all(&server.remote(&name))
+            .unwrap_or_else(|e| panic!("{which}: the whole tree goes, dotfiles and all: {e}"));
+
+        assert!(
+            !root.exists(),
+            "{which}: nothing should be left behind, found {:?}",
+            std::fs::read_dir(&root)
+                .map(|entries| entries.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+        );
+    }
 }

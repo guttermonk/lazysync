@@ -143,24 +143,51 @@ pub fn follow(leader: &mut Pane, follower: &mut Pane, on_missing: OnMissing) -> 
 /// one pane forty files down while the other sits at the top means reading
 /// two unrelated parts of two directories and calling it synchronized.
 ///
-/// **By ordinal position, not by name.** Lining equal names up against each
-/// other is a real thing to want, and lazysync already has it: union view
-/// merges both listings into one set of rows with one cursor, which is the
-/// honest way to do it because it can show that a name exists on one side
-/// only. A second, subtler alignment here would be a feature that looks like
-/// union view and disagrees with it in exactly the asymmetric cases that
-/// matter.
+/// **By name where both sides have it, by ordinal position where they do
+/// not.** This was ordinal only, with the reasoning that union view already
+/// lines equal names up and a second alignment here would be a feature that
+/// looks like it and disagrees with it. The disagreement never arrives: this
+/// only acts where *both* listings contain the name, which is precisely the
+/// case union view renders as one row. Where they differ it does nothing new,
+/// so there is no second answer to contradict the first with.
 ///
-/// Both are clamped by the follower's own length, so a shorter directory
-/// stops at its last entry rather than scrolling into blank space. A ghosted
-/// follower has no entries at all, which clamps to zero and costs nothing.
+/// What the ordinal rule cost was visible as soon as the two directories were
+/// not identical. One extra entry near the top of one side -- a `.zed/` the
+/// other does not have -- and every row below it is highlighted against
+/// something unrelated, under a title saying both panes are on the same path.
+/// Two cursors that name the same file are what "synchronized" means to
+/// anyone reading it.
+///
+/// The viewport follows the cursor rather than the leader's offset, so the
+/// two highlighted rows sit on the same screen line. With no name match that
+/// reduces to exactly the old arithmetic. Both are clamped by the follower's
+/// own length, so a shorter directory stops at its last entry rather than
+/// scrolling into blank space; a ghosted follower has no entries at all,
+/// which clamps to zero and costs nothing.
 pub fn follow_cursor(leader: &Pane, follower: &mut Pane) {
+    // Ordinal first, so a name with no counterpart lands where it always did.
     follower.set_cursor(leader.cursor());
 
-    // The renderer would pull a too-large offset back on its own to keep the
-    // selection visible, but only after drawing one frame from it. Clamping
-    // here means the follower never flashes a blank listing.
-    follower.scroll = leader.scroll.min(follower.len().saturating_sub(1));
+    // Then by name, which `select_name` applies only if the follower has it.
+    if let Some(name) = leader.selected().map(|entry| entry.name.clone()) {
+        follower.select_name(&name);
+    }
+
+    // The viewport moves by however far the name match moved the cursor, so
+    // the two highlighted rows land on the same screen line. With no match
+    // the shift is zero and this is the leader's own offset, as before.
+    //
+    // Decided here rather than left to the renderer, which would pull a
+    // too-large offset back on its own -- but only after drawing one frame
+    // from it, which the follower would show as a flash.
+    let (here, there) = (follower.cursor(), leader.cursor());
+    let scroll = if here >= there {
+        leader.scroll + (here - there)
+    } else {
+        leader.scroll.saturating_sub(there - here)
+    };
+
+    follower.scroll = scroll.min(follower.len().saturating_sub(1));
 }
 
 /// Which pane leads, given the configured policy and which pane has focus.

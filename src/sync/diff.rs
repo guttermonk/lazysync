@@ -142,8 +142,6 @@ pub fn plan_with_filters(
         direction,
         &comparator,
         config,
-        mtime_caveat,
-        mode_caveat,
         &policy,
         filters,
         scope,
@@ -156,6 +154,15 @@ pub fn plan_with_filters(
     // is marked rather than returned as-is, because the one thing that must
     // not happen is a confirmation window offering to apply it.
     built.cancelled = flow == Flow::Cancel;
+
+    // Said once, and only where it bites. A plan that writes nothing does not
+    // need to be told what the destination cannot preserve, and a window that
+    // warns about timestamps above a list of zero transfers is noise standing
+    // where a real warning will later go.
+    if built.rows.iter().any(Row::writes) {
+        built.caveats.extend(mtime_caveat);
+        built.caveats.extend(mode_caveat);
+    }
 
     built.sort();
     built
@@ -174,8 +181,6 @@ fn walk(
     direction: Direction,
     comparator: &Comparator,
     config: &Config,
-    mtime_caveat: Option<&'static str>,
-    mode_caveat: Option<&'static str>,
     policy: &super::safety::DeletePolicy,
     filters: &Filters,
     scope: Option<&Scope>,
@@ -309,8 +314,6 @@ fn walk(
                     direction,
                     comparator,
                     config,
-                    mtime_caveat,
-                    mode_caveat,
                     policy,
                     filters,
                     scope,
@@ -341,8 +344,6 @@ fn walk(
                     direction,
                     comparator,
                     config,
-                    mtime_caveat,
-                    mode_caveat,
                     policy,
                     filters,
                     scope,
@@ -414,23 +415,17 @@ fn walk(
                 // reading belongs.
                 let reason = comparator.compare(entry, other, None);
 
-                let caveat = if reason.differs() {
-                    mtime_caveat.or(mode_caveat)
-                } else {
-                    None
-                };
-
-                built.rows.push(Row {
-                    caveat,
-                    ..plan::compare_row(
-                        child,
-                        entry,
-                        other,
-                        reason,
-                        comparator.method(),
-                        direction.dest(),
-                    )
-                });
+                // No caveat here any more. What the backend cannot preserve
+                // is the same sentence for every one of these rows, so it is
+                // recorded once on the plan -- see `Plan::caveats`.
+                built.rows.push(plan::compare_row(
+                    child,
+                    entry,
+                    other,
+                    reason,
+                    comparator.method(),
+                    direction.dest(),
+                ));
             }
         }
     }

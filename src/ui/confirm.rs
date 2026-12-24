@@ -17,6 +17,30 @@
 //! 3. **The totals recompute live.** Excluding a row with `space` updates the
 //!    footer immediately, because a plan you can edit is one you will actually
 //!    read.
+//!
+//! And three about saying what the numbers mean, all of which came from the
+//! same report -- that a row of two sizes, two dates, `+437 B` and a fragment
+//! reading `the destination` was unreadable without the source open:
+//!
+//! 4. **The columns are labelled, by pane rather than by role.** `local` and
+//!    `remote`, because a bisync carries rows going both ways and
+//!    source/destination would have one column mean two things. Which side is
+//!    which is not recoverable from a size and a date, and the side you most
+//!    need to identify is the one about to be overwritten.
+//! 5. **Sections hold their rows visibly.** The fold marker sits in the
+//!    gutter and the rows indent under the heading. It used to lead the title
+//!    *inside* the name column, which pushed every heading two columns right
+//!    of the files belonging to it -- so the rows read as standing outside
+//!    their own section.
+//! 6. **Nothing is cut without saying so.** A 24-column cell held an
+//!    80-character sentence about what the destination could not preserve,
+//!    and what reached the screen was its first fifteen characters, on every
+//!    row. Backend limitations are now stated once above the plan (see
+//!    `Plan::caveats`); what is genuinely per-row is marked and spelled out
+//!    in full under the cursor; and anything still too wide ends in an
+//!    ellipsis rather than stopping mid-word. `DELETED ONE SIDE, CHANGED THE
+//!    OTHER` arriving as `DELETED ONE SIDE, CHANGE` is not a shortened
+//!    warning, it is a calmer one.
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -127,10 +151,37 @@ pub fn draw(
     let palette = &app.palette;
     let policy = DeletePolicy::from_config(&app.config.safety);
 
+    // The header grows by a line for each thing the destination cannot carry
+    // over. They are properties of the backend, so there are at most two and
+    // usually none -- which is why this is a variable height rather than a
+    // reserved row sitting empty on every other plan.
+    let caveats = plan.caveats.len().min(2) as u16;
+
+    // The footer holds the totals and the key hints always, plus a line each
+    // for an unreadable directory, a first bisync, and whatever the row under
+    // the cursor has to say. Sized to what is there rather than to the worst
+    // case, so an ordinary plan does not carry three blank rows.
+    let list = entries(plan, folded);
+    let selected = selected_row(&list, cursor);
+
+    // Two lines for a row carrying a caveat: the longest of them is a hundred
+    // characters and wraps on any ordinary terminal. Reserved rather than
+    // discovered, because the footer wraps -- so a line that needs a second
+    // one and is not given it does not get cut, it pushes the key hints off
+    // the bottom of the window.
+    let detail_lines = match selected {
+        None => 0,
+        Some(row) if row.caveat.is_some() => 2,
+        Some(_) => 1,
+    };
+
+    let footer_lines =
+        2 + u16::from(!plan.unreadable.is_empty()) + u16::from(plan.first_run) + detail_lines;
+
     let [header, body, footer] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(2 + caveats),
         Constraint::Min(5),
-        Constraint::Length(4),
+        Constraint::Length(footer_lines),
     ])
     .areas(area);
 
@@ -156,7 +207,6 @@ pub fn draw(
         .map(|key| format!("{key} to open"))
         .unwrap_or_default();
 
-    let list = entries(plan, folded);
     let rows: Vec<TableRow<'_>> = list
         .iter()
         .map(|entry| match entry {
@@ -169,20 +219,9 @@ pub fn draw(
         })
         .collect();
 
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Length(3), // marker + glyph
-            Constraint::Min(20),   // path
-            // 26 = 8 for the size, two spaces, 16 for "YYYY-MM-DD HH:MM".
-            // Anything narrower truncates the time to "2026-10-24 1", which
-            // defeats the point of showing both sides' timestamps at all.
-            Constraint::Length(26), // source size + time
-            Constraint::Length(26), // destination size + time
-            Constraint::Length(24), // delta / reason
-        ],
-    )
-    .row_highlight_style(palette.cursor_style());
+    let table = Table::new(rows, COLUMNS)
+        .header(header_row(palette))
+        .row_highlight_style(palette.cursor_style());
 
     let mut state =
         TableState::default().with_selected(Some(cursor.min(list.len().saturating_sub(1))));
@@ -190,9 +229,89 @@ pub fn draw(
 
     // Headings and rows alike: both are entries of the same flattened list,
     // which is what the cursor moves over and what a click selects.
-    hits.rows(inner, state.offset(), list.len(), super::Target::PlanEntry);
+    //
+    // Offset by the header, which the table draws on the first line of
+    // `inner` and which belongs to no entry. Without this every click in the
+    // window lands one row above what was clicked.
+    let body_rows = Rect {
+        y: inner.y.saturating_add(1),
+        height: inner.height.saturating_sub(1),
+        ..inner
+    };
+    hits.rows(
+        body_rows,
+        state.offset(),
+        list.len(),
+        super::Target::PlanEntry,
+    );
 
-    draw_footer(frame, app, plan, palette, footer);
+    draw_footer(frame, app, plan, selected, palette, footer);
+}
+
+/// The column widths, shared by the rows and the header that labels them.
+const COLUMNS: [Constraint; 5] = [
+    // The gutter: a section's fold marker, or a row's exclusion dash. The
+    // action glyph lives with the filename instead, so that a row reads as one
+    // thing indented under its heading rather than as a mark in the margin
+    // with a name somewhere off to the right.
+    Constraint::Length(2),
+    Constraint::Min(20), // heading, or the indented glyph and path
+    // 26 = 8 for the size, two spaces, 16 for "YYYY-MM-DD HH:MM". Anything
+    // narrower truncates the time to "2026-10-24 1", which defeats the point
+    // of showing both sides' timestamps at all.
+    Constraint::Length(26), // the local pane's size and time
+    Constraint::Length(26), // the remote pane's size and time
+    Constraint::Length(24), // what changes, and by how much
+];
+
+/// How far a row's contents sit inside its section heading.
+const INDENT: &str = "  ";
+
+/// The width of the rightmost column, which several things compete for.
+const CHANGE_WIDTH: usize = 24;
+
+/// Cut `text` to `width`, marking that it was cut.
+///
+/// Silent truncation is the failure this exists to prevent. `DELETED ONE
+/// SIDE, CHANGED THE OTHER` arrived in a 24-column cell as `DELETED ONE SIDE,
+/// CHANGE`, which is not a shortened warning -- it is a different and calmer
+/// one, on the rows where being wrong costs the most. An ellipsis at least
+/// says there is more, and the footer says what.
+fn fit(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+
+    let kept: String = text.chars().take(width.saturating_sub(1)).collect();
+    format!("{kept}\u{2026}")
+}
+
+/// The column labels.
+///
+/// Two unlabelled size-and-date columns are a puzzle: which side is which is
+/// not recoverable from the values, and the one that matters -- the one about
+/// to be overwritten -- is the one you most need to identify. They are named
+/// by *pane* rather than by role, because a bisync has rows going both ways
+/// and "source"/"destination" would mean different things on different lines.
+fn header_row<'a>(palette: &Palette) -> TableRow<'a> {
+    let style = Style::default().fg(palette.dim);
+
+    TableRow::new(vec![
+        Cell::from(""),
+        Cell::from(Line::from(Span::styled("file", style))),
+        Cell::from(Line::from(Span::styled("local", style))),
+        Cell::from(Line::from(Span::styled("remote", style))),
+        Cell::from(Line::from(Span::styled("change", style))),
+    ])
+}
+
+/// The plan row under the cursor, if the cursor is on one rather than on a
+/// heading.
+fn selected_row<'a>(list: &[Entry<'a>], cursor: usize) -> Option<&'a Row> {
+    match list.get(cursor) {
+        Some(Entry::Row { row, .. }) => Some(row),
+        _ => None,
+    }
 }
 
 fn draw_header(
@@ -204,7 +323,7 @@ fn draw_header(
 ) {
     let width = (area.width as usize).saturating_sub(30) / 2;
 
-    let lines = vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled(
                 " Sync  ",
@@ -269,6 +388,16 @@ fn draw_header(
         ]),
     ];
 
+    // What the destination cannot carry over, once, under the line that says
+    // how the comparison was made -- which is the other fact about *how* this
+    // plan was arrived at rather than about any file in it.
+    lines.extend(plan.caveats.iter().take(2).map(|caveat| {
+        Line::from(Span::styled(
+            format!(" {caveat}"),
+            Style::default().fg(palette.warn),
+        ))
+    }));
+
     frame.render_widget(Paragraph::new(lines), area);
 }
 
@@ -289,12 +418,16 @@ fn heading_row<'a>(
     };
 
     let marker = if folded { "\u{25b8}" } else { "\u{25be}" };
-    let text = format!("{marker} {} ({count})", section.title());
 
     TableRow::new(vec![
-        Cell::from(""),
+        // The fold marker goes in the gutter, not in front of the title. It
+        // used to lead the title *inside* the name column, which pushed every
+        // heading two columns right of the rows belonging to it -- so the
+        // files read as standing outside their own section rather than under
+        // it.
+        Cell::from(Line::from(Span::styled(marker, Style::default().fg(color)))),
         Cell::from(Line::from(Span::styled(
-            text,
+            format!("{} ({count})", section.title()),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ))),
         Cell::from(""),
@@ -345,11 +478,12 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
         row.action.glyph()
     };
 
-    let marker = if row.included { " " } else { "\u{2500}" };
+    let marker = if row.included { "" } else { "\u{2500}" };
 
-    // The fixed columns plus ratatui's one-column gap between each of the
-    // five: 3 + 26 + 26 + 24 + 4.
-    let path_width = (width as usize).saturating_sub(83).max(12);
+    // The fixed columns, ratatui's one-column gap between each of the five,
+    // and the indent and glyph that now sit in front of the path:
+    // 2 + 26 + 26 + 24 + 4 + 2 + 2.
+    let path_width = (width as usize).saturating_sub(86).max(12);
     let path_style = if !row.included {
         Style::default()
             .fg(palette.ghost)
@@ -363,14 +497,25 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
     };
 
     let mut cells = vec![
-        Cell::from(Line::from(vec![
-            Span::styled(marker, Style::default().fg(palette.dim)),
-            Span::styled(glyph, Style::default().fg(glyph_color)),
-        ])),
+        // The gutter carries only whether the row is in the plan. An excluded
+        // row is already ghosted and struck through; the dash is what makes
+        // that legible in a theme where the two greys are close.
         Cell::from(Line::from(Span::styled(
-            shorten_path(&row.path.display().to_string(), path_width),
-            path_style,
+            marker,
+            Style::default().fg(palette.dim),
         ))),
+        // Glyph and path together, indented under the heading: the direction
+        // belongs to the file, so it reads with the name rather than from the
+        // far margin.
+        Cell::from(Line::from(vec![
+            Span::raw(INDENT),
+            Span::styled(glyph, Style::default().fg(glyph_color)),
+            Span::raw(" "),
+            Span::styled(
+                shorten_path(&row.path.display().to_string(), path_width),
+                path_style,
+            ),
+        ])),
         // By *pane*, not by role. The columns are "local" and "remote", and a
         // bisync plan has rows pointing both ways -- rendering `source` then
         // `dest` would put the remote file in the left-hand column for every
@@ -380,7 +525,10 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
         Cell::from(side(row.side_of(1), palette, row.included)),
     ];
 
-    // The rightmost column: why, and by how much.
+    // The rightmost column: why, and by how much. The caveat mark is reserved
+    // for out of the budget rather than appended over it, so the one thing on
+    // the row that says "there is more to read" is not itself cut off.
+    let budget = CHANGE_WIDTH - if row.caveat.is_some() { 2 } else { 0 };
     let mut detail = Vec::new();
     if let Some(resolution) = row.resolution {
         // A conflict shows its decision, or the lack of one. The reason it is
@@ -394,12 +542,12 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
             settled => (settled.label().to_string(), palette.ok),
         };
         detail.push(Span::styled(
-            text,
+            fit(&text, budget),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ));
     } else if danger {
         detail.push(Span::styled(
-            row.reason.describe().to_string(),
+            fit(row.reason.describe(), budget),
             Style::default()
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
@@ -422,17 +570,19 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
             ));
         } else {
             detail.push(Span::styled(
-                row.reason.describe().to_string(),
+                fit(row.reason.describe(), budget),
                 Style::default().fg(palette.dim),
             ));
         }
     }
 
-    if let Some(caveat) = row.caveat {
-        detail.push(Span::styled(
-            format!("  {caveat}"),
-            Style::default().fg(palette.warn),
-        ));
+    // A caveat gets a mark here and its sentence in the footer, under the
+    // cursor. There is no width at which "the destination is a symlink;
+    // writing through it could modify a file outside the sync root" fits in a
+    // column beside a size and two dates, and a quarter of it is worse than a
+    // pointer to the whole.
+    if row.caveat.is_some() {
+        detail.push(Span::styled(" \u{26a0}", Style::default().fg(palette.warn)));
     }
 
     cells.push(Cell::from(Line::from(detail)));
@@ -463,7 +613,14 @@ fn side<'a>(value: Option<Side>, palette: &Palette, included: bool) -> Line<'a> 
     }
 }
 
-fn draw_footer(frame: &mut Frame<'_>, app: &App, plan: &Plan, palette: &Palette, area: Rect) {
+fn draw_footer(
+    frame: &mut Frame<'_>,
+    app: &App,
+    plan: &Plan,
+    selected: Option<&Row>,
+    palette: &Palette,
+    area: Rect,
+) {
     let totals = plan.totals();
     let mut lines = Vec::new();
 
@@ -569,6 +726,36 @@ fn draw_footer(frame: &mut Frame<'_>, app: &App, plan: &Plan, palette: &Palette,
             " first sync of this pair: nothing will be deleted, since a file on one side only              is as likely to be new as removed",
             Style::default().fg(palette.warn),
         )));
+    }
+
+    // Whatever the row under the cursor has to say that will not fit in 24
+    // columns. Some of these run to a hundred characters -- "the destination
+    // is a symlink; writing through it could modify a file outside the sync
+    // root" is a reason to leave a row alone, and in the column it arrived as
+    // "the destination is a sy". A row is a summary; this is where the
+    // sentence is allowed to finish.
+    //
+    // The reason comes too, even when it did fit. A line that appears only
+    // for the unusual rows is one you do not learn to look at, and the whole
+    // complaint this answers was not knowing what the columns were saying.
+    if let Some(row) = selected {
+        let mut detail = vec![Span::styled(
+            format!(" {}", row.reason.describe()),
+            Style::default().fg(if row.clobbers_newer() {
+                palette.danger
+            } else {
+                palette.dim
+            }),
+        )];
+
+        if let Some(caveat) = row.caveat {
+            detail.push(Span::styled(
+                format!(" \u{2014} {caveat}"),
+                Style::default().fg(palette.warn),
+            ));
+        }
+
+        lines.push(Line::from(detail));
     }
 
     // The resolution keys are offered only when there is something to
@@ -784,6 +971,187 @@ mod tests {
 
     /// Every row must render without panicking at a realistic width,
     /// including the dangerous, excluded and caveat paths.
+    /// The whole window, as text, so the layout can be asserted rather than
+    /// described.
+    fn render(plan: &Plan, cursor: usize, width: u16, height: u16) -> Vec<String> {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_path_buf();
+        let mut app =
+            crate::app::App::new(crate::config::Config::default(), here.clone(), here).unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        let mut hits = super::super::HitMap::default();
+        terminal
+            .draw(|frame| {
+                draw(frame, &app, plan, cursor, &[], frame.area(), &mut hits);
+            })
+            .unwrap();
+        app.status.clear();
+
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// What the window looks like, printed for a human to read.
+    ///
+    /// Not an assertion -- the assertions below pin the parts that matter.
+    /// This is here because a layout argued about in prose is a layout nobody
+    /// can check.
+    #[test]
+    #[ignore = "a viewer, not a test: cargo test -- --ignored --nocapture plan_window"]
+    fn the_plan_window_as_drawn() {
+        let mut plan = sample();
+        plan.caveats
+            .push("the remote cannot set timestamps, so the next sync will see these as changed");
+        plan.rows[2].caveat = Some(
+            "the destination is a symlink; writing through it could modify a file outside the \
+             sync root. Not transferred",
+        );
+
+        // On the row with something to say, which is where the footer line
+        // earns its place.
+        for line in render(&plan, 4, 110, 18) {
+            println!("|{line}");
+        }
+    }
+
+    /// The columns say what they hold.
+    ///
+    /// Two size-and-date pairs with nothing above them is a puzzle: which
+    /// side is which cannot be recovered from the values, and the one you
+    /// most need to identify is the one about to be overwritten.
+    #[test]
+    fn the_columns_are_labelled() {
+        let drawn = render(&sample(), 0, 110, 18).join("\n");
+
+        let header = drawn
+            .lines()
+            .find(|line| line.contains("file"))
+            .expect("a header row");
+
+        for label in ["file", "local", "remote", "change"] {
+            assert!(header.contains(label), "{label} missing from {header:?}");
+        }
+
+        // Named by pane rather than by role: a bisync has rows going both
+        // ways, so "source" and "destination" would label different things on
+        // different lines.
+        assert!(!header.contains("source"), "{header:?}");
+        assert!(!header.contains("destination"), "{header:?}");
+    }
+
+    /// A section holds its rows, and has to look like it.
+    ///
+    /// The fold marker used to lead the title *inside* the name column, which
+    /// pushed every heading two columns right of the files belonging to it --
+    /// so the rows read as standing outside their own section.
+    #[test]
+    fn a_heading_sits_outside_the_rows_it_holds() {
+        let drawn = render(&sample(), 0, 110, 18);
+
+        let heading = drawn
+            .iter()
+            .find(|line| line.contains("Create"))
+            .expect("the Create heading");
+        let row = drawn
+            .iter()
+            .find(|line| line.contains("new.txt"))
+            .expect("the row under it");
+
+        // Columns, not bytes: the border and the fold marker are both
+        // multi-byte, so `str::find` would report the heading as further
+        // right than it is drawn and the comparison would pass for the wrong
+        // reason.
+        let column = |line: &str, needle: &str| {
+            let at = line.find(needle).expect(needle);
+            line[..at].chars().count()
+        };
+
+        let title = column(heading, "Create");
+        let name = column(row, "new.txt");
+        let glyph = column(row, "+");
+        let marker = column(heading, "\u{25be}");
+
+        assert!(
+            marker < title,
+            "the fold marker belongs in the gutter, left of the title"
+        );
+        assert!(
+            title < glyph && glyph < name,
+            "a row nests under its heading: title at {title}, glyph at {glyph}, name at {name}"
+        );
+    }
+
+    /// What a backend cannot preserve is said once, where it is true of the
+    /// whole plan -- not copied onto every row into a column a quarter its
+    /// length.
+    #[test]
+    fn a_backend_limitation_is_stated_once_above_the_rows() {
+        let mut plan = sample();
+        plan.caveats
+            .push("the remote cannot set timestamps, so the next sync will see these as changed");
+
+        let drawn = render(&plan, 0, 110, 18);
+        let said: Vec<&String> = drawn
+            .iter()
+            .filter(|line| line.contains("cannot set timestamps"))
+            .collect();
+
+        assert_eq!(said.len(), 1, "said once, not per row: {said:?}");
+        assert!(
+            said[0].contains("the next sync will see these as changed"),
+            "and said in full, which is the half that was being cut: {:?}",
+            said[0]
+        );
+    }
+
+    /// A caveat that cannot fit beside a size and two dates is marked on the
+    /// row and spelled out under the cursor.
+    #[test]
+    fn a_long_caveat_is_readable_in_full_beneath_the_plan() {
+        let long = "the destination is a symlink; writing through it could modify a file outside \
+                    the sync root. Not transferred";
+        let mut plan = sample();
+        plan.rows[2].caveat = Some(long);
+
+        // Cursor on that row: heading, new.txt, heading, changed.txt,
+        // danger.txt.
+        let drawn = render(&plan, 4, 120, 20).join(" ");
+
+        assert!(
+            drawn.contains("outside the sync root"),
+            "the end of the sentence has to reach the screen: {drawn:?}"
+        );
+        assert!(
+            drawn.contains('\u{26a0}'),
+            "and the row has to say there is something to read"
+        );
+    }
+
+    /// Nothing is cut without saying so.
+    #[test]
+    fn a_value_too_wide_for_its_column_is_marked_as_cut() {
+        assert_eq!(fit("size differs", CHANGE_WIDTH), "size differs");
+        assert_eq!(
+            fit("DELETED ONE SIDE, CHANGED THE OTHER", CHANGE_WIDTH),
+            "DELETED ONE SIDE, CHANG\u{2026}",
+            "the old rendering was `DELETED ONE SIDE, CHANGE`, which is not a \
+             shortened warning but a calmer one"
+        );
+        assert_eq!(fit("abc", 3), "abc");
+        assert_eq!(fit("abcd", 3), "ab\u{2026}");
+    }
+
     #[test]
     fn every_row_renders() {
         let palette = crate::config::Theme::default().palette().unwrap();

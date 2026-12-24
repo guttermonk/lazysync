@@ -290,11 +290,11 @@ pub fn plan(
 
     // Caveats are per *direction* here, which a one-directional plan does not
     // have to think about: a push to FTP loses its timestamp and the pull back
-    // does not. Computed once each.
-    let caveats = Caveats {
-        to_remote: caveat(local.capabilities(), remote.capabilities()),
-        to_local: caveat(remote.capabilities(), local.capabilities()),
-    };
+    // does not. Computed once each, and named by side for the same reason --
+    // over rows pointing both ways, "the destination" does not say which half
+    // of the plan it is talking about.
+    let to_remote = caveat(local.capabilities(), remote.capabilities(), Dest::Remote);
+    let to_local = caveat(remote.capabilities(), local.capabilities(), Dest::Local);
 
     let flow = walk(
         &mut Sides {
@@ -310,7 +310,6 @@ pub fn plan(
         config,
         filters,
         &policy,
-        &caveats,
         first_run,
         progress,
         &mut built,
@@ -320,6 +319,25 @@ pub fn plan(
     // be a deletion justified by an absence, and an absence the walk never
     // got to is not an absence. Marked, and thrown away by the caller.
     built.cancelled = flow == Flow::Cancel;
+
+    // On the plan rather than on every row it applies to, and only for the
+    // directions this plan actually writes in: a two-way run that happens to
+    // have nothing going out to the remote should not warn about what the
+    // remote cannot keep.
+    if built
+        .rows
+        .iter()
+        .any(|row| row.writes() && row.target_pane == 1)
+    {
+        built.caveats.extend(to_remote);
+    }
+    if built
+        .rows
+        .iter()
+        .any(|row| row.writes() && row.target_pane == 0)
+    {
+        built.caveats.extend(to_local);
+    }
 
     built.sort();
     built
@@ -356,29 +374,34 @@ impl Sides<'_> {
     }
 }
 
-/// What each direction cannot preserve.
-struct Caveats {
-    to_remote: Option<&'static str>,
-    to_local: Option<&'static str>,
-}
-
-impl Caveats {
-    const fn for_target(&self, pane: usize) -> Option<&'static str> {
-        if pane == 0 {
-            self.to_local
-        } else {
-            self.to_remote
-        }
-    }
+/// Which side is being written to, for a caveat that has to name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dest {
+    Local,
+    Remote,
 }
 
 /// What writing from `source` to `dest` cannot carry over.
-fn caveat(source: Capabilities, dest: Capabilities) -> Option<&'static str> {
+///
+/// Named by side rather than called "the destination": a bisync plan carries
+/// rows going both ways, and a warning that does not say which direction it
+/// applies to is one the reader has to guess at.
+fn caveat(source: Capabilities, dest: Capabilities, side: Dest) -> Option<&'static str> {
     if !dest.set_mtime && source.mtime {
-        return Some("the destination cannot set timestamps");
+        return Some(match side {
+            Dest::Remote => {
+                "the remote cannot set timestamps, so the next sync will see these as changed"
+            }
+            Dest::Local => {
+                "this machine cannot set timestamps, so the next sync will see these as changed"
+            }
+        });
     }
     if !dest.mode && source.mode {
-        return Some("the destination has no permission bits");
+        return Some(match side {
+            Dest::Remote => "the remote has no permission bits",
+            Dest::Local => "this machine has no permission bits",
+        });
     }
     None
 }
@@ -395,7 +418,6 @@ fn walk(
     config: &Config,
     filters: &Filters,
     policy: &super::safety::DeletePolicy,
-    caveats: &Caveats,
     first_run: bool,
     progress: &mut dyn Progress,
     built: &mut Plan,
@@ -506,8 +528,8 @@ fn walk(
             // plans its contents.
             (Some(EntryKind::Dir), Some(EntryKind::Dir)) => {
                 if recurse(
-                    sides, &child, depth, comparator, snapshot, config, filters, policy, caveats,
-                    first_run, progress, built,
+                    sides, &child, depth, comparator, snapshot, config, filters, policy, first_run,
+                    progress, built,
                 ) == Flow::Cancel
                 {
                     return Flow::Cancel;
@@ -522,8 +544,8 @@ fn walk(
                     1,
                 ));
                 if recurse(
-                    sides, &child, depth, comparator, snapshot, config, filters, policy, caveats,
-                    first_run, progress, built,
+                    sides, &child, depth, comparator, snapshot, config, filters, policy, first_run,
+                    progress, built,
                 ) == Flow::Cancel
                 {
                     return Flow::Cancel;
@@ -538,8 +560,8 @@ fn walk(
                     0,
                 ));
                 if recurse(
-                    sides, &child, depth, comparator, snapshot, config, filters, policy, caveats,
-                    first_run, progress, built,
+                    sides, &child, depth, comparator, snapshot, config, filters, policy, first_run,
+                    progress, built,
                 ) == Flow::Cancel
                 {
                     return Flow::Cancel;
@@ -578,7 +600,7 @@ fn walk(
                     first_run,
                 );
 
-                if let Some(row) = row_for(verdict, &child, local, remote, comparator, caveats) {
+                if let Some(row) = row_for(verdict, &child, local, remote, comparator) {
                     built.rows.push(row);
                 }
             }
@@ -600,7 +622,6 @@ fn recurse(
     config: &Config,
     filters: &Filters,
     policy: &super::safety::DeletePolicy,
-    caveats: &Caveats,
     first_run: bool,
     progress: &mut dyn Progress,
     built: &mut Plan,
@@ -614,7 +635,6 @@ fn recurse(
         config,
         filters,
         policy,
-        caveats,
         first_run,
         progress,
         built,
@@ -632,7 +652,6 @@ fn row_for(
     local: Option<&Entry>,
     remote: Option<&Entry>,
     comparator: &Comparator,
-    caveats: &Caveats,
 ) -> Option<Row> {
     match verdict {
         // An agreeing path still gets a row, so the window's "Skipped,
@@ -678,7 +697,6 @@ fn row_for(
             // here -- but the reason is the bisync one, so set it explicitly
             // rather than relying on that coincidence.
             row.reason = reason;
-            row.caveat = caveats.for_target(target_pane);
             Some(row)
         }
 

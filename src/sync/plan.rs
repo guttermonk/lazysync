@@ -346,6 +346,15 @@ impl Row {
             Action::Skip => false,
         }
     }
+
+    /// Whether this row writes a file to the destination.
+    ///
+    /// Narrower than [`Self::is_effective`]: a delete is effective and writes
+    /// nothing, and what the destination cannot *preserve* -- a timestamp, a
+    /// mode -- only matters for a file being put there. See [`Plan::caveats`].
+    pub const fn writes(&self) -> bool {
+        matches!(self.action, Action::Create | Action::Overwrite)
+    }
 }
 
 /// Everything a sync would do.
@@ -407,6 +416,20 @@ pub struct Plan {
     /// be deleted, since a path on one side only is as likely to be new as
     /// removed.
     pub first_run: bool,
+
+    /// What the destination cannot carry over, said once for the whole plan.
+    ///
+    /// These are properties of the *backend* -- FTP cannot set a timestamp,
+    /// S3 has no mode bits -- so they are the same sentence for every row
+    /// writing to that side. They used to be copied onto each row and shown
+    /// in the rightmost column, which is 24 columns wide against a sentence
+    /// of eighty: what reached the screen was `the destination` and nothing
+    /// after it, on every line, which reads as a label for the column rather
+    /// than as the warning it is.
+    ///
+    /// Caveats that genuinely differ per file -- a symlink, a type clash --
+    /// stay on [`Row::caveat`], where they belong.
+    pub caveats: Vec<&'static str>,
 }
 
 impl Plan {

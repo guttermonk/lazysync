@@ -31,6 +31,12 @@
 #                           dotfiles unless asked with `-a`, which is what the
 #                           servers the fallback exists for actually do. Empty
 #                           if it could not start. See legacy_ftpd.py.
+#   LAZYSYNC_TEST_FTP_LS_PORT
+#                           a fourth with MLSD *and* an `ls`-style LIST, which
+#                           is what ProFTPD, vsftpd and Pure-FTPd all do. The
+#                           only server here that can fail the dotfile stat
+#                           tests: the stock pyftpdlib lists dotfiles in LIST,
+#                           so against it they pass either way.
 
 set -euo pipefail
 
@@ -40,10 +46,11 @@ work="${2:?usage: ftpd.sh start|stop <workdir>}"
 pidfile="$work/ftpd.pid"
 tls_pidfile="$work/ftpsd.pid"
 legacy_pidfile="$work/legacy.pid"
+ls_pidfile="$work/ls.pid"
 
 case "$action" in
 stop)
-    for file in "$pidfile" "$tls_pidfile" "$legacy_pidfile"; do
+    for file in "$pidfile" "$tls_pidfile" "$legacy_pidfile" "$ls_pidfile"; do
         if [[ -f "$file" ]]; then
             kill "$(cat "$file")" 2>/dev/null || true
             rm -f "$file"
@@ -230,10 +237,45 @@ if legacy_port="$(free_port)"; then
     fi
 fi
 
+# A fourth server, and the one that matches what is actually out there:
+# MLSD *and* a LIST that is `ls`, so dotfiles are listed by one and hidden by
+# the other. ProFTPD, vsftpd and Pure-FTPd all behave this way.
+#
+# It earns its place by being the only server here that can fail the dotfile
+# stat tests. The stock pyftpdlib shows dotfiles in LIST, so against it those
+# tests pass whether or not the client asks the right question -- which is
+# exactly how the bug reached a release.
+ls_port=""
+if ls_port="$(free_port)"; then
+    nohup python3 "$(dirname "${BASH_SOURCE[0]}")/legacy_ftpd.py" \
+        "$ls_port" "$work/root" "$user" "$pass" --keep-mlsd \
+        >"$work/ls.log" 2>&1 &
+
+    echo $! >"$ls_pidfile"
+
+    ls_ready=""
+    ls_pid="$(cat "$ls_pidfile")"
+    for _ in $(seq 100); do
+        if (exec 3<>/dev/tcp/127.0.0.1/"$ls_port") 2>/dev/null; then
+            exec 3<&- 3>&-
+            ls_ready="yes"
+            break
+        fi
+        kill -0 "$ls_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if [[ -z "$ls_ready" ]]; then
+        echo "the ls-listing FTP server did not come up, so those tests will skip:" >&2
+        cat "$work/ls.log" >&2 || true
+        ls_port=""
+    fi
+fi
+
 cat <<EOF
 export LAZYSYNC_TEST_FTP_PORT=$port
 export LAZYSYNC_TEST_FTPS_PORT=$tls_port
 export LAZYSYNC_TEST_FTP_LEGACY_PORT=$legacy_port
+export LAZYSYNC_TEST_FTP_LS_PORT=$ls_port
 export LAZYSYNC_TEST_FTP_USER=$user
 export LAZYSYNC_TEST_FTP_PASS=$pass
 export LAZYSYNC_TEST_FTP_ROOT=$work/root

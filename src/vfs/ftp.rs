@@ -438,6 +438,25 @@ pub(super) fn stat_mlst(client: &mut FtpFs, path: &Path) -> Option<File> {
     Some(convert_listed(path.to_path_buf(), &entry))
 }
 
+/// Stat one path by listing its parent with `LIST -a`.
+///
+/// The fallback for a server with no `MLST`, and it exists for the same
+/// reason [`list_all`] does. `remotefs`'s own stat already walks the parent
+/// like this -- but with a plain `LIST`, which is `ls`, which hides dotfiles.
+/// So on a pre-RFC-3659 server a `.htaccess` that `LIST -a` had just put on
+/// screen was still reported as not existing by everything that asked about
+/// it on its own, and deleting it failed naming a path in plain sight.
+///
+/// Costs exactly what the stat it replaces costs: one listing of the parent.
+pub(super) fn stat_via_list_all(client: &mut FtpFs, path: &Path) -> Option<File> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_str()?;
+
+    list_all(client, parent)?
+        .into_iter()
+        .find(|file| file.name() == name)
+}
+
 /// One `MLSD` or `MLST` entry, in the shape the rest of the VFS speaks.
 fn convert_listed(path: PathBuf, entry: &ListedFile) -> File {
     let file_type = if entry.is_symlink() {

@@ -238,18 +238,22 @@ over the UI.
 `sp` transfers nothing. It builds a plan and shows it:
 
 ```
- Sync  ~/proj  →  box:/srv/www      compare: size+mtime  tolerance: 2s  deletions move to .lazysync-backup/
+ Sync  ~/proj  →  box:/srv/www
+ compare: size+mtime  tolerance: 2s  deletions move to .lazysync-backup/
+ the remote cannot set timestamps, so the next sync will see these as changed
 ┌──────────────────────────────────────────────────────────────────────────────────────────┐
-│    ▾ Create (1)                                                                          │
-│ +  src/main.rs                11 B  2026-10-24 14:14        —                   +11 B    │
-│    ▾ Overwrite (2)                                                                       │
-│ ↓  config.toml                 5 B  2026-09-02 16:30      5 B  2026-10-23 19:02  DESTINATION IS NEWER │
-│ ↑  index.html                 11 B  2026-10-24 13:02      5 B  2026-10-21 14:14  +6 B    │
-│    ▾ Delete (1)                                                                          │
-│ ✗  obsolete.txt                  —                        8 B  2026-10-24 18:22  not on the source   │
-│    ▸ Skipped, identical (1)                                                              │
+│   file                      local                     remote                    change   │
+│▾  Create (1)                                                                             │
+│     + src/main.rs            11 B  2026-10-24 14:14       —                     +11 B    │
+│▾  Overwrite (2)                                                                          │
+│     ↓ config.toml             5 B  2026-09-02 16:30     5 B  2026-10-23 19:02   DESTINATION IS NEWER │
+│     ↑ index.html             11 B  2026-10-24 13:02     5 B  2026-10-21 14:14   +6 B     │
+│▾  Delete (1)                                                                             │
+│     ✗ obsolete.txt              —                       8 B  2026-10-24 18:22   not on the source    │
+│▸  Skipped, identical (1)                                                                 │
 └──────────────────────────────────────────────────────────────────────────────────────────┘
  3 ops · 27 B out · 1 unchanged · 1 would overwrite NEWER data
+ DESTINATION IS NEWER
 ```
 
 Both sides' size and timestamp on every row, so "overwrite" is never an
@@ -257,6 +261,18 @@ abstract word. A **newer destination is red** — the one outcome of a sync that
 destroys work. `space` excludes a row and the totals recompute immediately.
 The plan *is* the dry run: `y` applies exactly these rows and nothing else has
 a path to the executor.
+
+**The columns are labelled, and they are named by pane.** `local` and `remote`
+rather than source and destination: a bisync carries rows going both ways, so
+naming them by role would have the same column mean different things on
+different lines.
+
+**What a backend cannot carry over is said once, above the rows.** FTP cannot
+set a timestamp and S3 has no mode bits — properties of the destination, not
+of any one file, so repeating them per row spent the width on the same
+sentence over and over. Anything that genuinely belongs to a single row — a
+symlink, a type clash — is marked `⚠` on it and spelled out in full under the
+cursor, where there is room to finish the sentence.
 
 Deletions move to `.lazysync-backup/` by default rather than vanishing, and a
 mirror that would empty the destination is refused outright.
@@ -385,12 +401,19 @@ nothing hashes anything.
 ### Synchronized browsing
 
 `S` couples the panes. Entering `src/api` on one side takes the other to its
-own `src/api`, and scrolling one scrolls the other — row N beside row N, which
-is what makes two directories side by side a comparison.
+own `src/api`, and scrolling one scrolls the other — which is what makes two
+directories side by side a comparison.
 
-It follows by *ordinal position*, not by name; a shorter directory stops at its
-own last entry. If you want equal names lined up, that is union view (`u`),
-which merges both listings with `L`/`R`/`LR` markers and can show that a name
+**The cursor follows by name where both sides have it**, so the two highlighted
+rows name the same file and are drawn on the same line. Where the name has no
+counterpart it falls back to the row number, and a shorter directory stops at
+its own last entry. This used to be by row number throughout, which looked
+right only while the listings were identical: one extra entry near the top of
+one side and every row below it was highlighted against something unrelated,
+under a title saying both panes were on the same path.
+
+For a whole listing lined up rather than a cursor, that is union view (`u`),
+which merges both sides with `L`/`R`/`LR` markers and can show that a name
 exists on one side only — the thing that makes a sparse local checkout
 navigable against a full remote.
 
