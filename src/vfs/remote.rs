@@ -693,7 +693,12 @@ pub fn translate(error: RemoteError, context: &str) -> VfsError {
         // rejected certificate as "the server refused the connection", which
         // sends you to look at your firewall over something else entirely.
         // `tests/ftp.rs` pins this.
-        RemoteErrorType::ConnectionError => VfsError::Protocol {
+        // Its own variant rather than a `Protocol` error, because a caller
+        // part-way through a long sequence -- a tree walk, a queue of
+        // transfers -- has to be able to tell "this path failed" from "the
+        // session is gone, and so is every answer after this one". The
+        // message is kept either way, and the two render identically.
+        RemoteErrorType::ConnectionError => VfsError::ConnectionLost {
             context: context.to_owned(),
             message: error.to_string(),
         },
@@ -836,14 +841,14 @@ mod tests {
         );
 
         match translate(error, "connecting to box:21") {
-            VfsError::Protocol { context, message } => {
+            VfsError::ConnectionLost { context, message } => {
                 assert_eq!(context, "connecting to box:21");
                 assert!(
                     message.contains("certificate"),
                     "the cause has to survive the translation: {message}"
                 );
             }
-            other => panic!("expected a Protocol error carrying the cause, got {other:?}"),
+            other => panic!("expected a ConnectionLost error carrying the cause, got {other:?}"),
         }
     }
 

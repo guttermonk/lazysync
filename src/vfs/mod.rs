@@ -402,6 +402,20 @@ pub enum VfsError {
     /// A protocol lazysync does not speak yet, refused by name.
     #[error("{0}")]
     Unsupported(String),
+    /// The session itself is gone: the socket broke, stalled past its
+    /// timeout, or was never established.
+    ///
+    /// Distinct from [`Self::Protocol`] because it is a fact about the
+    /// *connection* rather than about the path that happened to be asked
+    /// for, and that difference decides what a caller doing a long sequence
+    /// of operations should do next. A directory that cannot be read is one
+    /// directory; a connection that has dropped means every call after it
+    /// fails too, and anything built from those answers is fiction.
+    ///
+    /// Its `Display` is `Protocol`'s, so the reason -- a rejected
+    /// certificate, a refused connection -- still reaches the screen whole.
+    #[error("{context}: {message}")]
+    ConnectionLost { context: String, message: String },
     #[error("{context}: {message}")]
     Protocol { context: String, message: String },
     #[error("{context}: {source}")]
@@ -417,5 +431,32 @@ impl VfsError {
     /// rather than as an error worth reporting.
     pub const fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound(_) | Self::NotADirectory(_))
+    }
+
+    /// Whether the session is gone, so every further call on this backend
+    /// will fail the same way.
+    ///
+    /// What a tree walk asks before deciding whether to carry on. The I/O
+    /// kinds are the ones a dead socket produces -- `WouldBlock` among them,
+    /// which is what a read that hit its stall timeout returns, and what
+    /// reached the screen as `Resource temporarily unavailable` while a plan
+    /// was being built against a server that had stopped answering.
+    pub fn is_connection_lost(&self) -> bool {
+        use std::io::ErrorKind;
+
+        match self {
+            Self::NotConnected | Self::ConnectionLost { .. } => true,
+            Self::Io { source, .. } => matches!(
+                source.kind(),
+                ErrorKind::BrokenPipe
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::NotConnected
+                    | ErrorKind::TimedOut
+                    | ErrorKind::UnexpectedEof
+                    | ErrorKind::WouldBlock
+            ),
+            _ => false,
+        }
     }
 }

@@ -1886,6 +1886,21 @@ impl App {
         progress.finish();
         self.progress = progress;
 
+        // The walk stopped itself: the session died part way through. The
+        // plan covers whatever was read before that and nothing after, so it
+        // is thrown away rather than shown -- the alternative is a window
+        // offering to upload a tree because the listings it was compared
+        // against failed.
+        //
+        // Reported as a problem rather than an answer, because nothing the
+        // user did caused it and there is something to do about it: the
+        // keepalive reconnects, and planning again then works.
+        if let Some(why) = plan.aborted {
+            self.status = format!("{} stopped -- {why}", mode.label());
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
         if plan.cancelled {
             // Nothing was read that can be trusted as a whole, so nothing is
             // shown. Said out loud, because a sync key that silently returned
@@ -2059,9 +2074,16 @@ impl App {
         progress.finish();
         self.progress = progress;
 
+        // No snapshot in either case, for the same reason: a snapshot claims
+        // the two trees were examined and agreed, and neither of these
+        // examined more than part of one.
+        if let Some(why) = plan.aborted {
+            self.status = format!("bisync stopped -- {why}");
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
         if plan.cancelled {
-            // No snapshot is written either. A snapshot claims the two trees
-            // were examined and agreed; a cancelled scan examined part of one.
             self.status = "bisync cancelled -- nothing was scanned".into();
             self.status_kind = StatusKind::Answer;
             return;

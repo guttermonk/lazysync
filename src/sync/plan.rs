@@ -409,6 +409,16 @@ pub struct Plan {
     /// refuses to apply.
     pub refusal: Option<String>,
 
+    /// Set when the walk gave up part way, with why.
+    ///
+    /// A dropped session is the case: every listing after it fails, so the
+    /// rest of the walk is asking a dead socket questions and believing the
+    /// answers. Such a plan is thrown away rather than shown, for the same
+    /// reason a cancelled one is -- it describes part of a tree, with no way
+    /// to tell which part -- but it is a different sentence to the user, who
+    /// did not ask for this one to stop.
+    pub aborted: Option<String>,
+
     /// Set when the user stopped the scan before it finished.
     ///
     /// Such a plan covers part of a tree with no way to tell which part, so

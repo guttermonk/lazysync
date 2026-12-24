@@ -153,6 +153,10 @@ pub fn plan_with_filters(
     // which is a plan for part of a tree with no way to tell which part. It
     // is marked rather than returned as-is, because the one thing that must
     // not happen is a confirmation window offering to apply it.
+    //
+    // A walk that stopped itself -- `aborted` -- is marked the same way and
+    // says so separately: the plan is equally partial, and the user needs a
+    // different sentence, since they did not ask for this one to stop.
     built.cancelled = flow == Flow::Cancel;
 
     // Said once, and only where it bites. A plan that writes nothing does not
@@ -200,6 +204,10 @@ fn walk(
 
     let source_entries = match source.list(&source_dir) {
         Ok(entries) => entries,
+        Err(e) if e.is_connection_lost() => {
+            built.aborted = Some(format!("the source connection dropped: {e}"));
+            return Flow::Cancel;
+        }
         Err(e) => {
             // The source side being unreadable means this subtree cannot be
             // planned at all, so it is recorded and skipped rather than
@@ -216,22 +224,35 @@ fn walk(
     let dest_entries = match dest.list(&dest_dir) {
         Ok(entries) => entries,
         Err(e) if e.is_not_found() => Vec::new(),
+
+        // **A dropped session ends the walk.** Every call after it fails the
+        // same way, so carrying on means asking a dead socket about two
+        // hundred more directories -- each one waiting out its own stall
+        // timeout with the screen frozen -- and then presenting whatever came
+        // back as a plan.
+        //
+        // The reported shape of that: an FTPS session died part way through,
+        // 144 destination listings failed, and because a failed listing used
+        // to be treated as an empty directory, every file under those 144
+        // became a creation. The window offered to upload 1539 files and 52
+        // MB over a tree where five files had changed.
+        Err(e) if e.is_connection_lost() => {
+            built.aborted = Some(format!("the connection dropped: {e}"));
+            return Flow::Cancel;
+        }
+
+        // Any other failure is about this directory alone -- permission,
+        // a server that will not list one path -- so the walk goes on. The
+        // subtree is skipped rather than planned from an empty listing: a
+        // listing that failed is not evidence of an empty directory, and
+        // treating it as one invents a creation for every file in it.
         Err(e) => {
             built
                 .unreadable
                 .push((relative.to_path_buf(), format!("destination: {e}")));
-            // Carry on with an empty destination listing. Planning creations
-            // for a directory that could not be read is safe -- a create that
-            // finds a file already there fails loudly -- whereas planning
-            // *deletions* from a listing we do not have would be catastrophic,
-            // so that is suppressed below.
-            Vec::new()
+            return Flow::Continue;
         }
     };
-    let dest_readable = !built
-        .unreadable
-        .iter()
-        .any(|(path, why)| path == relative && why.starts_with("destination:"));
 
     // Both listings are done, which on a remote is this directory's whole
     // cost. Reported before the comparison so the spinner moves at the rate
@@ -430,11 +451,13 @@ fn walk(
         }
     }
 
-    // Extraneous entries on the destination. Only in a mirror, and only when
-    // the destination listing was actually read: deleting based on a listing
-    // that failed would remove files for no reason other than a transient
-    // error.
-    if direction.delete_extraneous && dest_readable {
+    // Extraneous entries on the destination. Only in a mirror.
+    //
+    // No readability guard here any more: a directory whose destination
+    // listing failed returns above, so reaching this point means the listing
+    // was read. Deleting on the strength of one that failed would remove
+    // files for no reason other than a transient error.
+    if direction.delete_extraneous {
         for entry in &dest_entries {
             if skip_hidden(entry, config) {
                 continue;
@@ -579,6 +602,246 @@ mod tests {
             left,
             right,
         }
+    }
+
+    /// A local filesystem whose listings start failing part way through.
+    ///
+    /// The shape of the report this exists for: an FTPS session that answered
+    /// the first few directories and then stopped answering at all.
+    struct Flaky {
+        inner: LocalFs,
+        /// Listings answered normally before the failures begin.
+        healthy: usize,
+        listed: usize,
+        /// What every listing after that fails with.
+        error: fn() -> VfsError,
+    }
+
+    impl Flaky {
+        fn new(healthy: usize, error: fn() -> VfsError) -> Self {
+            Self {
+                inner: LocalFs::new(),
+                healthy,
+                listed: 0,
+                error,
+            }
+        }
+
+        fn dropped_connection() -> VfsError {
+            // What the reporter saw, down to the wording: a read that hit its
+            // stall timeout, surfaced by `remotefs` as a connection error.
+            VfsError::ConnectionLost {
+                context: "listing /www/sandbox/fire-starting".into(),
+                message: "Connection error: Resource temporarily unavailable".into(),
+            }
+        }
+
+        fn refused() -> VfsError {
+            VfsError::PermissionDenied("/www/sandbox/private".into())
+        }
+    }
+
+    impl Vfs for Flaky {
+        fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+            self.listed += 1;
+            if self.listed > self.healthy {
+                return Err((self.error)());
+            }
+            self.inner.list(path)
+        }
+
+        fn scheme(&self) -> &str {
+            self.inner.scheme()
+        }
+        fn naming(&self) -> crate::vfs::Naming {
+            self.inner.naming()
+        }
+        fn capabilities(&self) -> crate::vfs::Capabilities {
+            self.inner.capabilities()
+        }
+        fn is_dir(&mut self, path: &Path) -> bool {
+            self.inner.is_dir(path)
+        }
+        fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.create_dir(path)
+        }
+        fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+            self.inner.stat(path)
+        }
+        fn read_into(
+            &mut self,
+            path: &Path,
+            dest: &mut (dyn std::io::Write + Send),
+        ) -> Result<u64, VfsError> {
+            self.inner.read_into(path, dest)
+        }
+        fn open_read(
+            &mut self,
+            path: &Path,
+            offset: u64,
+        ) -> Result<Box<dyn crate::vfs::ReadHandle>, VfsError> {
+            self.inner.open_read(path, offset)
+        }
+        fn open_write(
+            &mut self,
+            path: &Path,
+            metadata: &crate::vfs::WriteMetadata,
+            append: bool,
+        ) -> Result<Box<dyn crate::vfs::WriteHandle>, VfsError> {
+            self.inner.open_write(path, metadata, append)
+        }
+        fn write_from(
+            &mut self,
+            path: &Path,
+            metadata: &crate::vfs::WriteMetadata,
+            src: &mut (dyn std::io::Read + Send),
+        ) -> Result<u64, VfsError> {
+            self.inner.write_from(path, metadata, src)
+        }
+        fn set_times(
+            &mut self,
+            path: &Path,
+            metadata: &crate::vfs::WriteMetadata,
+        ) -> Result<(), VfsError> {
+            self.inner.set_times(path, metadata)
+        }
+        fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), VfsError> {
+            self.inner.set_mode(path, mode)
+        }
+        fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.remove_file(path)
+        }
+        fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.inner.remove_dir_all(path)
+        }
+        fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+            self.inner.rename(from, to)
+        }
+        fn home(&mut self) -> Option<PathBuf> {
+            self.inner.home()
+        }
+        fn root(&self) -> PathBuf {
+            self.inner.root()
+        }
+    }
+
+    /// Both trees, with a destination that stops answering.
+    fn against_flaky(t: &Trees, dest: &mut Flaky) -> Plan {
+        let mut source = LocalFs::new();
+        plan_with_filters(
+            Endpoint {
+                fs: &mut source,
+                root: &t.left,
+                label: "local".into(),
+            },
+            Endpoint {
+                fs: dest,
+                root: &t.right,
+                label: "remote".into(),
+            },
+            Direction {
+                source: 0,
+                delete_extraneous: false,
+            },
+            &Config::default(),
+            &Filters::default(),
+            None,
+            &mut super::Silent,
+        )
+    }
+
+    /// A tree that exists identically on both sides, deep enough to walk.
+    fn mirrored(t: &Trees) {
+        for dir in ["", "one", "two", "three", "three/deep"] {
+            for name in ["a.txt", "b.txt"] {
+                let relative = Path::new(dir).join(name);
+                write(&t.left.join(&relative), "same", 1000);
+                write(&t.right.join(&relative), "same", 1000);
+            }
+        }
+    }
+
+    /// **The 1539 creates.** A session that dies part way through a walk must
+    /// end it, not have every directory after it answer "empty".
+    ///
+    /// As reported: an FTPS connection dropped mid-plan, 144 destination
+    /// listings failed, and because a failed listing was treated as an empty
+    /// directory, every file under those 144 became a creation. The window
+    /// offered to upload 1539 files and 52 MB to a tree where five files had
+    /// changed -- and a create, unlike an overwrite, carries no destination
+    /// side for the executor to re-check before writing.
+    #[test]
+    fn a_dropped_connection_ends_the_walk_rather_than_inventing_creations() {
+        let t = trees();
+        mirrored(&t);
+
+        let mut dest = Flaky::new(1, Flaky::dropped_connection);
+        let plan = against_flaky(&t, &mut dest);
+
+        assert!(plan.cancelled, "a partial plan must never be offered");
+        let why = plan.aborted.expect("and it has to say why");
+        assert!(why.contains("connection dropped"), "{why}");
+
+        assert!(
+            !plan
+                .rows
+                .iter()
+                .any(|row| matches!(row.action, Action::Create)),
+            "a listing that failed is not evidence of an empty directory: {:?}",
+            plan.rows
+                .iter()
+                .filter(|r| matches!(r.action, Action::Create))
+                .map(|r| &r.path)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// And it stops *immediately*, rather than paying a stall timeout per
+    /// remaining directory with the screen frozen.
+    #[test]
+    fn a_dropped_connection_is_not_asked_again() {
+        let t = trees();
+        mirrored(&t);
+
+        let mut dest = Flaky::new(1, Flaky::dropped_connection);
+        let _ = against_flaky(&t, &mut dest);
+
+        assert_eq!(
+            dest.listed, 2,
+            "one good listing, one that failed, and no further questions"
+        );
+    }
+
+    /// A failure that is about one directory is still only about that one:
+    /// the walk goes on, and the directory is reported rather than planned
+    /// from a listing nobody has.
+    #[test]
+    fn an_unreadable_directory_is_skipped_not_treated_as_empty() {
+        let t = trees();
+        mirrored(&t);
+
+        // Healthy enough to list the root, then refuse everything below it.
+        let mut dest = Flaky::new(1, Flaky::refused);
+        let plan = against_flaky(&t, &mut dest);
+
+        assert!(!plan.cancelled, "one refused directory is not a dead walk");
+        assert!(plan.aborted.is_none());
+        assert!(
+            dest.listed > 2,
+            "the walk carries on past a single refusal: {} listings",
+            dest.listed
+        );
+        assert!(
+            !plan
+                .rows
+                .iter()
+                .any(|row| matches!(row.action, Action::Create)),
+            "nothing may be planned from a listing that failed"
+        );
+        assert!(
+            !plan.unreadable.is_empty(),
+            "and what was skipped has to be reported"
+        );
     }
 
     /// Watches a walk, and can stop it after a given number of entries.

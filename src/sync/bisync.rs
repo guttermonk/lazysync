@@ -438,6 +438,14 @@ fn walk(
     for pane in [0, 1] {
         match sides.list(pane, relative) {
             Ok(entries) => listings[pane] = entries,
+            // A dropped session ends the walk rather than costing one
+            // unreadable entry per remaining directory, each paid for with
+            // its own stall timeout. See `diff::walk`, which carries the
+            // story this came from.
+            Err(e) if e.is_connection_lost() => {
+                built.aborted = Some(format!("the connection dropped: {e}"));
+                return Flow::Cancel;
+            }
             Err(e) => {
                 let side = if pane == 0 { "local" } else { "remote" };
                 built

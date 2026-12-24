@@ -293,6 +293,15 @@ cursor, where there is room to finish the sentence.
 Deletions move to `.lazysync-backup/` by default rather than vanishing, and a
 mirror that would empty the destination is refused outright.
 
+**A listing that failed is never read as an empty directory.** A destination
+directory lazysync could not list is reported under the plan and its contents
+are not planned at all — because "I could not see what is there" and "there is
+nothing there" produce the same rows otherwise, and those rows are a creation
+for every file in it. And if the *session* drops mid-walk, planning stops
+there and says so rather than asking a dead socket about the rest of the tree:
+every one of those answers fails, and a plan built from them would offer to
+upload a tree that is already on the server.
+
 ### Two-way sync
 
 `sb` syncs both ways in one pass; the header shows `⇄` and rows point in
