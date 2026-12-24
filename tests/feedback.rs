@@ -19,7 +19,6 @@ use lazysync::{
     config::Config,
     event::{Dispatch, Dispatcher},
     keys::{Action, Key, ModifiedKey},
-    sync::progress::{Flow, Progress, Step},
 };
 use ratatui::{backend::TestBackend, Terminal};
 use tempfile::TempDir;
@@ -337,68 +336,6 @@ fn the_message_depends_on_the_screen_it_is_pressed_on() {
 
     assert!(h.app.announce_work(Action::EnterDir));
     assert_eq!(h.app.status, "opening web-server...");
-}
-
-// ── Stopping a scan ──────────────────────────────────────────────────────
-
-/// Stops the walk at the first thing it is told about.
-struct StopAtOnce {
-    stopped: usize,
-}
-
-impl Progress for StopAtOnce {
-    fn step(&mut self, _step: Step<'_>) -> Flow {
-        self.stopped += 1;
-        Flow::Cancel
-    }
-}
-
-/// A scan the user stops leaves the browser exactly as it was -- and says so,
-/// because a sync key that silently did nothing reads as a key that failed.
-#[test]
-fn a_cancelled_scan_opens_no_plan_and_explains_itself() {
-    let mut h = Harness::new();
-    fs::write(h.dir.path().join("left/fresh.txt"), "new").unwrap();
-    for pane in &mut h.app.panes {
-        pane.reload();
-    }
-
-    h.app.progress = Box::new(StopAtOnce { stopped: 0 });
-    h.app.handle(Action::SyncPush);
-
-    assert_eq!(h.app.screen, Screen::Browser, "no window opened");
-    assert!(h.app.plan.is_none(), "no plan was kept");
-    assert!(
-        h.app.status.contains("cancelled"),
-        "the status should say what happened: {:?}",
-        h.app.status
-    );
-}
-
-/// The sink is lent to the walk and given back. Without that, the second
-/// sync of a session would report to nothing -- no spinner, and no way to
-/// stop it.
-#[test]
-fn the_progress_sink_survives_the_scan_it_was_lent_to() {
-    let mut h = Harness::new();
-    fs::write(h.dir.path().join("left/fresh.txt"), "new").unwrap();
-    for pane in &mut h.app.panes {
-        pane.reload();
-    }
-
-    h.app.progress = Box::new(StopAtOnce { stopped: 0 });
-
-    h.app.handle(Action::SyncPush);
-    assert!(h.app.plan.is_none());
-
-    // Again. If the sink had not been put back, this would plan normally and
-    // open the confirmation window.
-    h.app.handle(Action::SyncPush);
-    assert!(
-        h.app.plan.is_none(),
-        "the second scan reported to nothing, so it could not be stopped"
-    );
-    assert_eq!(h.app.screen, Screen::Browser);
 }
 
 /// Belt and braces for the harness itself: both panes are under the temp

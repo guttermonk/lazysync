@@ -184,12 +184,16 @@ fn draw_line(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ));
     }
 
-    // A listing still out at a server displaces whatever the last keystroke
-    // answered, because it is the reason the next keystroke is being ignored.
-    // Displaces rather than overwrites: `app.status` is left alone and comes
-    // back the moment the listing does, so "deleted 3 items" is not lost to
-    // the reload that followed it.
-    if let Some(note) = app.listing_status() {
+    // A walk out on a worker thread, or a listing still out at a server,
+    // displaces whatever the last keystroke answered: it is the reason the
+    // next keystroke is being ignored. Displaces rather than overwrites:
+    // `app.status` is left alone and comes back the moment the work does, so
+    // "deleted 3 items" is not lost to the reload that followed it.
+    //
+    // The plan comes first of the two. It is the one that can run for
+    // minutes, and it is the only one with a key that does something while
+    // it runs.
+    if let Some(note) = app.planning_status().or_else(|| app.listing_status()) {
         spans.push(Span::styled(
             format!(" {note} "),
             Style::default()

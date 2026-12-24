@@ -1,23 +1,29 @@
 //! Watching a tree walk that has not finished yet.
 //!
-//! Planning a sync is one blocking call that lists every directory on both
-//! sides -- one network round trip each, over SFTP -- and lazysync draws
-//! nothing and answers no keys while it runs. A twenty-second scan is
-//! indistinguishable from a hang, and the keys pressed during it used to sit
-//! in the terminal's buffer and then all arrive at once when it finished.
+//! Planning a sync is one long call that lists every directory on both sides
+//! -- one network round trip each -- so it reports where it has got to. What
+//! is done with that is the caller's business: everything headless uses
+//! [`Silent`], which is what keeps `lazysync sync --yes` from needing a
+//! terminal at all, and the TUI runs the walk on a worker thread that reports
+//! through [`Shared`] while the main loop goes on drawing.
 //!
-//! So the walk reports where it has got to. What is done with that is the
-//! caller's business: the TUI animates a spinner and watches for the cancel
-//! key, and everything headless uses [`Silent`], which is what keeps
-//! `lazysync sync --yes` from needing a terminal at all.
-//!
-//! This is not the whole fix. The scan still owns the thread it runs on, so
-//! the browser underneath it is frozen rather than merely busy -- the real
-//! answer is a walk that yields, the way `sync::transfer` already does. What
-//! this buys is that the wait is legible and interruptible, which is most of
-//! what a frozen-looking program costs you.
+//! **It used to own the thread that draws**, and a scan was therefore a
+//! frozen application: no repaint, no keys, and -- because the stop key could
+//! only be read between directories -- no way to stop it while it was inside
+//! the listing that was taking the time. A server that went quiet froze
+//! lazysync for as long as the socket's stall timeout allowed, which on a
+//! control connection is two minutes. The spinner this module used to drive
+//! painted its own row around ratatui to say something during that, and the
+//! trade it was making is gone now along with it: the status line is drawn by
+//! the renderer like everything else, because there is a renderer running.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+};
 
 /// Whether the walk should keep going.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,28 +60,6 @@ pub trait Progress {
 
     /// Called once when the walk ends, cancelled or not.
     fn finish(&mut self) {}
-
-    /// Whether this sink has written to the screen behind the renderer's
-    /// back, and so owes it a full repaint.
-    ///
-    /// **Taken, not read**: the answer is true once per debt, and the caller
-    /// settles it by repainting. A sink that returns `true` for ever would
-    /// have the screen cleared on every frame.
-    ///
-    /// This exists because a scan can be started from places that never pass
-    /// through the one function that used to clear up after it -- watch mode
-    /// steps straight off the main loop, and Enter on a file plans a sync
-    /// through an action nothing marked as blocking. A status row written
-    /// outside the renderer and never repainted leaves `planning push...` on
-    /// screen for ever, which is indistinguishable from a hang. Asking the
-    /// sink rather than the caller is what makes that impossible to forget:
-    /// whoever starts a walk, the debt is recorded by the thing that
-    /// incurred it.
-    ///
-    /// `false` by default, so a headless sink costs nothing.
-    fn take_screen_debt(&mut self) -> bool {
-        false
-    }
 }
 
 /// Reports nothing and never cancels.
@@ -85,6 +69,68 @@ pub trait Progress {
 pub struct Silent;
 
 impl Progress for Silent {}
+
+/// What a walk on a worker thread has got to, and whether it should stop.
+///
+/// Plain atomics rather than a channel. The reader wants *the latest* counts
+/// once a frame, not every one of the forty thousand increments that produced
+/// them, and a channel would have the main loop draining a backlog it is
+/// going to throw away. The cancel flag goes the other way for the same
+/// reason: one bit, written by whoever presses the key, read by the walk at
+/// every step.
+#[derive(Debug, Default)]
+pub struct Counts {
+    pub directories: AtomicUsize,
+    pub entries: AtomicUsize,
+    /// Set by the UI thread to ask the walk to stop.
+    pub cancel: AtomicBool,
+}
+
+impl Counts {
+    pub fn directories(&self) -> usize {
+        self.directories.load(Ordering::Relaxed)
+    }
+
+    pub fn entries(&self) -> usize {
+        self.entries.load(Ordering::Relaxed)
+    }
+
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The sink a threaded walk reports through.
+///
+/// `Relaxed` throughout: these are a progress display and a stop request, not
+/// a lock. A count read one step late is a spinner that is one step behind,
+/// and a cancel noticed on the next entry rather than this one is a walk that
+/// stops a millisecond later -- while the thing it is actually waiting for is
+/// a directory listing from a server.
+pub struct Shared {
+    counts: Arc<Counts>,
+}
+
+impl Shared {
+    pub const fn new(counts: Arc<Counts>) -> Self {
+        Self { counts }
+    }
+}
+
+impl Progress for Shared {
+    fn step(&mut self, step: Step<'_>) -> Flow {
+        match step {
+            Step::Directory(_) => self.counts.directories.fetch_add(1, Ordering::Relaxed),
+            Step::Entry => self.counts.entries.fetch_add(1, Ordering::Relaxed),
+        };
+
+        if self.counts.cancel.load(Ordering::Relaxed) {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -19,6 +19,12 @@
 //! every request for it with an error rather than pretending. The window is
 //! bounded by `config::Connection::timeout_secs`, after which the listing
 //! comes back as a failure instead of never coming back at all.
+//!
+//! [`Pane::lend`] is the same mechanism for the other long operation:
+//! planning a sync, which needs *both* panes' backends and walks both trees.
+//! It came later and for the same reported symptom -- a frozen application
+//! and a server taking its time -- which is the argument for one way of
+//! getting a backend onto a worker thread rather than two.
 
 use std::{
     collections::HashSet,
@@ -327,7 +333,7 @@ impl Pane {
         let path = self.cwd.clone();
         let listing = path.clone();
 
-        let parked = Parked::standing_in_for(self.vfs.as_ref());
+        let parked = Parked::standing_in_for(self.vfs.as_ref(), "reading a directory listing");
         let mut vfs = std::mem::replace(&mut self.vfs, Box::new(parked));
 
         // Detached rather than joined, which is the entire point: nothing
@@ -347,6 +353,33 @@ impl Pane {
             select,
             since: Instant::now(),
         });
+    }
+
+    /// Hand the backend to somebody else for a while.
+    ///
+    /// The same lending [`Self::begin_reload`] does, for the other long
+    /// operation a pane's backend is needed for: planning a sync walks both
+    /// trees, and on a remote that is a round trip per directory. It runs on
+    /// a worker thread for exactly the reason a listing does -- so the loop
+    /// underneath keeps drawing and `q` keeps working -- and this is how the
+    /// backend gets there.
+    ///
+    /// Unlike a reload, the rows stay: the pane is still standing on the
+    /// directory it was, nothing about it is being re-read, and clearing the
+    /// listing would blank both panes for the length of the plan. What the
+    /// user is looking at remains true.
+    ///
+    /// **Only the main loop should call this**, and it must pair with
+    /// [`Self::take_back`]: until then every operation on this pane's backend
+    /// fails, and the loop is expected to accept nothing that would try one.
+    pub fn lend(&mut self, doing: &'static str) -> Box<dyn Vfs> {
+        let parked = Parked::standing_in_for(self.vfs.as_ref(), doing);
+        std::mem::replace(&mut self.vfs, Box::new(parked))
+    }
+
+    /// Put a lent backend back.
+    pub fn take_back(&mut self, vfs: Box<dyn Vfs>) {
+        self.vfs = vfs;
     }
 
     /// Take the backend back if the listing has landed.
@@ -709,17 +742,22 @@ pub struct Parked {
     capabilities: Capabilities,
     has_session: bool,
     root: PathBuf,
+    /// What it is away doing, for the refusal. Two things lend a backend out
+    /// now -- a listing and a plan -- and a message naming the wrong one is
+    /// a message that sends somebody looking in the wrong place.
+    doing: &'static str,
 }
 
 impl Parked {
     /// Copy the facts a pane needs off the backend being lent out.
-    fn standing_in_for(vfs: &dyn Vfs) -> Self {
+    fn standing_in_for(vfs: &dyn Vfs, doing: &'static str) -> Self {
         Self {
             scheme: vfs.scheme().to_string(),
             naming: vfs.naming(),
             capabilities: vfs.capabilities(),
             has_session: vfs.has_session(),
             root: vfs.root(),
+            doing,
         }
     }
 
@@ -727,7 +765,7 @@ impl Parked {
     fn busy<T>(&self, doing: String) -> Result<T, VfsError> {
         Err(VfsError::Protocol {
             context: doing,
-            message: "the connection is away reading a directory listing".into(),
+            message: format!("the connection is away {}", self.doing),
         })
     }
 }

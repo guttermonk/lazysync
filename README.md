@@ -166,11 +166,17 @@ unless you say otherwise.
 profile` field. Without one they say so and are not offered in the key bar.
 Every other sync key works against whatever two directories are open.
 
-Planning walks both trees, which over SFTP takes as long as the network does.
-The status line shows a spinner, a running count, and your cancel key; a
-stopped scan opens no window, because half a tree is not a plan you could
-review. The browser is frozen while it runs — making the walk yield is the
-remaining piece.
+Planning walks both trees, which over a network takes as long as the network
+does. **It runs on a worker thread**, so the browser underneath keeps drawing
+and `q` keeps working however slow or silent the server is; the status line
+counts directories as they land and names the key that stops it. That key
+works *during* a listing rather than only between them, which is the
+difference between a long wait and a hang. A stopped scan opens no window,
+because half a tree is not a plan you could review.
+
+Against two local directories the walk is inline — `read_dir` cannot block on
+a network, and a thread to save nothing is a worse trade than the frame of
+latency it costs.
 
 ### Marks scope the sync
 

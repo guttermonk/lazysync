@@ -10,7 +10,15 @@
 //! destination moved under it is skipped rather than clobbered, and a mirror
 //! that would empty the destination is refused.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use filetime::FileTime;
 use lazysync::{
@@ -19,8 +27,117 @@ use lazysync::{
     event::{Dispatch, Dispatcher},
     keys::{Key, ModifiedKey},
     sync::plan::{Action, Section},
+    vfs::{Entry, LocalFs, Vfs, VfsError, WriteMetadata},
 };
 use tempfile::TempDir;
+
+/// A backend that claims a session, and whose listings can be held open.
+///
+/// Two things about it matter. `has_session` is what decides that a plan is
+/// walked on a worker thread rather than inline, and the gate is what lets a
+/// test look at the browser *while* a listing is in flight -- which is the
+/// property the threading exists for and the one that cannot be checked
+/// against a local filesystem that always answers at once.
+struct Session {
+    inner: LocalFs,
+    open: Arc<AtomicBool>,
+    listed: Arc<AtomicUsize>,
+}
+
+impl Session {
+    fn new(open: Arc<AtomicBool>, listed: Arc<AtomicUsize>) -> Self {
+        Self {
+            inner: LocalFs::new(),
+            open,
+            listed,
+        }
+    }
+}
+
+impl Vfs for Session {
+    fn has_session(&self) -> bool {
+        true
+    }
+
+    fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+        // The stand-in for a server that has not answered yet.
+        while !self.open.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.listed.fetch_add(1, Ordering::Relaxed);
+        self.inner.list(path)
+    }
+
+    fn scheme(&self) -> &str {
+        "session"
+    }
+    fn naming(&self) -> lazysync::vfs::Naming {
+        self.inner.naming()
+    }
+    fn capabilities(&self) -> lazysync::vfs::Capabilities {
+        self.inner.capabilities()
+    }
+    fn is_dir(&mut self, path: &Path) -> bool {
+        self.inner.is_dir(path)
+    }
+    fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.inner.create_dir(path)
+    }
+    fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+        self.inner.stat(path)
+    }
+    fn read_into(
+        &mut self,
+        path: &Path,
+        dest: &mut (dyn std::io::Write + Send),
+    ) -> Result<u64, VfsError> {
+        self.inner.read_into(path, dest)
+    }
+    fn open_read(
+        &mut self,
+        path: &Path,
+        offset: u64,
+    ) -> Result<Box<dyn lazysync::vfs::ReadHandle>, VfsError> {
+        self.inner.open_read(path, offset)
+    }
+    fn open_write(
+        &mut self,
+        path: &Path,
+        metadata: &WriteMetadata,
+        append: bool,
+    ) -> Result<Box<dyn lazysync::vfs::WriteHandle>, VfsError> {
+        self.inner.open_write(path, metadata, append)
+    }
+    fn write_from(
+        &mut self,
+        path: &Path,
+        metadata: &WriteMetadata,
+        src: &mut (dyn std::io::Read + Send),
+    ) -> Result<u64, VfsError> {
+        self.inner.write_from(path, metadata, src)
+    }
+    fn set_times(&mut self, path: &Path, metadata: &WriteMetadata) -> Result<(), VfsError> {
+        self.inner.set_times(path, metadata)
+    }
+    fn set_mode(&mut self, path: &Path, mode: u32) -> Result<(), VfsError> {
+        self.inner.set_mode(path, mode)
+    }
+    fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.inner.remove_file(path)
+    }
+    fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+        self.inner.remove_dir_all(path)
+    }
+    fn rename(&mut self, from: &Path, to: &Path) -> Result<(), VfsError> {
+        self.inner.rename(from, to)
+    }
+    fn home(&mut self) -> Option<PathBuf> {
+        self.inner.home()
+    }
+    fn root(&self) -> PathBuf {
+        self.inner.root()
+    }
+}
 
 /// Write a file with a fixed mtime, so comparisons test the rule rather than
 /// how fast the test ran.
@@ -589,6 +706,141 @@ fn sl_plans_a_pull_in_the_other_direction() {
         fs::read_to_string(h.left().join("a")).unwrap(),
         "new content",
         "a pull writes to the local side"
+    );
+}
+
+// ── Planning off the draw thread ────────────────────────────────────────────
+
+/// Set up a harness whose remote pane is a held-open session.
+///
+/// Returns the gate -- store `true` to let listings through -- and the count
+/// of listings that have actually happened.
+fn with_held_session(h: &mut Harness) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let open = Arc::new(AtomicBool::new(false));
+    let listed = Arc::new(AtomicUsize::new(0));
+    h.app.panes[1].vfs = Box::new(Session::new(Arc::clone(&open), Arc::clone(&listed)));
+    (open, listed)
+}
+
+/// Pump the way the main loop does, until the walk lands.
+fn pump(h: &mut Harness) {
+    for _ in 0..5_000 {
+        if h.app.collect_plan() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("the walk never landed: {}", h.app.status);
+}
+
+/// **The freeze.** A plan against a server that has not answered yet must
+/// leave the application running.
+///
+/// It used to be one blocking call on the thread that draws, so a slow
+/// listing was a dead screen: no repaint, no keys, and the stop key unread
+/// until the walk came out of the listing it was stuck in. Reported as a
+/// hang, repeatedly, because that is what it is.
+#[test]
+fn a_remote_plan_is_walked_off_the_draw_thread() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    write(&h.right().join("index.html"), "old", 1_000_000);
+    h.refresh();
+
+    let (open, listed) = with_held_session(&mut h);
+
+    h.press("sp");
+
+    // The walk is out, and the browser it was started from is still there.
+    assert!(h.app.planning_in_flight(), "{}", h.app.status);
+    assert_eq!(h.app.screen, Screen::Browser);
+    assert!(h.app.plan.is_none(), "nothing to show yet");
+    assert_eq!(listed.load(Ordering::Relaxed), 0, "and it is held");
+
+    // The status line says what is happening and how to stop it, rather than
+    // standing still with the last answer on it.
+    let note = h.app.planning_status().expect("a line while it runs");
+    assert!(note.contains("planning push"), "{note}");
+    assert!(note.contains("to stop"), "{note}");
+
+    // A second sync key while one is out is refused rather than lending
+    // backends that are already lent.
+    h.press("sp");
+    assert!(
+        h.app.status.contains("already planning"),
+        "{}",
+        h.app.status
+    );
+
+    open.store(true, Ordering::Relaxed);
+    pump(&mut h);
+
+    assert_eq!(h.app.screen, Screen::Confirm, "{}", h.app.status);
+    assert_eq!(h.app.plan.as_ref().unwrap().count(Section::Overwrite), 1);
+    assert!(!h.app.planning_in_flight());
+
+    // And the backend came home: a pane still holding the stand-in would
+    // refuse every listing from here on.
+    let path = h.right();
+    assert!(
+        h.app.panes[1].vfs.list(&path).is_ok(),
+        "the backend has to be back in the pane"
+    );
+}
+
+/// Stopping works *while* the walk is inside a listing, which is the whole
+/// difference. The key used to be read only between directories -- so during
+/// the one listing that was taking the time, the key that stops it did
+/// nothing.
+#[test]
+fn a_walk_can_be_stopped_while_it_is_inside_a_listing() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    h.refresh();
+
+    let (open, _) = with_held_session(&mut h);
+
+    h.press("sp");
+    assert!(h.app.planning_in_flight());
+
+    // Pressed while the listing is still out.
+    h.app.stop_planning();
+
+    open.store(true, Ordering::Relaxed);
+    pump(&mut h);
+
+    assert_eq!(h.app.screen, Screen::Browser, "no window for half a plan");
+    assert!(h.app.plan.is_none());
+    assert!(h.app.status.contains("cancelled"), "{}", h.app.status);
+}
+
+/// Nothing else touches the panes while their backends are elsewhere.
+#[test]
+fn a_reload_is_not_started_while_a_walk_has_the_backends() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    h.refresh();
+
+    let (open, listed) = with_held_session(&mut h);
+
+    h.press("sp");
+    assert!(h.app.planning_in_flight());
+
+    // What the main loop does on every pass. It must not hand a worker
+    // thread the stand-in the walk left behind.
+    h.app.panes[1].request_reload();
+    h.app.begin_listings();
+    assert!(
+        !h.app.listing_in_flight(),
+        "a reload started during a walk would list through a `Parked`"
+    );
+
+    open.store(true, Ordering::Relaxed);
+    pump(&mut h);
+
+    assert!(
+        listed.load(Ordering::Relaxed) > 0,
+        "the walk's own listings still happened"
     );
 }
 

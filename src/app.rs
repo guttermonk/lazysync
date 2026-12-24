@@ -10,6 +10,8 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -450,14 +452,15 @@ pub struct App {
     /// event loop, and rebuilt from nothing every frame.
     pub hits: HitMap,
 
-    /// Where a tree walk reports to while it is running.
+    /// A plan being walked on a worker thread, if there is one.
     ///
-    /// [`progress::Silent`] unless something installs a real one: the event
-    /// loop does, with a sink that animates a spinner and watches for the
-    /// cancel key. Keeping it here rather than passing it down through
-    /// `handle` means `App` never learns what a terminal is, and every
-    /// headless path keeps the default that reports nothing.
-    pub progress: Box<dyn progress::Progress>,
+    /// Planning lists every directory on both sides, which on a remote is a
+    /// round trip each, and a server that goes quiet can hold one of those
+    /// for as long as the socket's stall timeout allows. Doing that on the
+    /// thread that draws is what made a slow plan indistinguishable from a
+    /// hang -- so it is done on a worker, and this is what the loop pumps
+    /// while it runs. See [`Planning`].
+    planning: Option<Planning>,
 
     /// The chord in progress: the keys pressed that have not yet resolved.
     ///
@@ -473,6 +476,46 @@ pub struct App {
     /// A host key awaiting approval, kept so that accepting it can record the
     /// key rather than having to re-read it from the server.
     host_key: Option<Box<HostKey>>,
+}
+
+/// A tree walk out on a worker thread.
+///
+/// Both panes' backends go with it -- a plan compares two trees, so it needs
+/// both -- and come home in the same message as the plan. Until then each
+/// pane holds a [`browser::Parked`] stand-in and the main loop accepts
+/// nothing but quitting and the stop key, for the same reason it does while
+/// a listing is out: the backends are genuinely elsewhere.
+pub struct Planning {
+    /// The backends, in pane order, and what the walk produced.
+    answer: mpsc::Receiver<([Box<dyn Vfs>; 2], Plan)>,
+    /// Where the walk has got to, and the flag that stops it.
+    counts: Arc<progress::Counts>,
+    since: Instant,
+    /// What the status line calls it: `planning push`.
+    label: String,
+    /// What to do with the plan when it lands.
+    next: Planned,
+}
+
+/// What a finished walk turns into.
+///
+/// Carried rather than recomputed, because by the time the plan lands the
+/// panes may have been reloaded and the marks that scoped it are no longer
+/// the fact they were when the key was pressed.
+enum Planned {
+    OneWay {
+        mode: SyncMode,
+        scoped_names: Vec<String>,
+        /// Set when watch mode started this, with how many changes it saw.
+        /// Watch applies without confirmation, and the log records that the
+        /// plan was never reviewed.
+        unattended: Option<usize>,
+    },
+    Bisync {
+        local_root: PathBuf,
+        remote_key: String,
+        first_run: bool,
+    },
 }
 
 impl App {
@@ -541,7 +584,7 @@ impl App {
             retained_scratch: Vec::new(),
             keepalive_at: None,
             hits: HitMap::default(),
-            progress: Box::new(progress::Silent),
+            planning: None,
             pending_keys: Vec::new(),
             connecting: None,
             host_key: None,
@@ -1761,7 +1804,7 @@ impl App {
     /// confirmation window is the only route to applying it -- which is why
     /// there is no "sync now" that skips this.
     pub fn begin_sync(&mut self, mode: SyncMode) {
-        self.begin_sync_scoped(mode, None);
+        self.plan_scoped(mode, None, None);
     }
 
     /// [`Self::begin_sync`], with the option of naming the scope outright.
@@ -1772,6 +1815,33 @@ impl App {
     /// widened to the marks, or pressing Enter on an unmarked file after
     /// marking others would sync the others.
     pub fn begin_sync_scoped(&mut self, mode: SyncMode, scope: Option<HashSet<String>>) {
+        self.plan_scoped(mode, scope, None);
+    }
+
+    /// [`Self::begin_sync`] for watch mode, which reviews nothing.
+    ///
+    /// The change count travels with the walk so the message at the end can
+    /// name it. By then the batch it came from is long gone, and over a
+    /// remote the walk outlives the call that started it.
+    fn begin_sync_unattended(&mut self, mode: SyncMode, changes: usize) {
+        self.plan_scoped(mode, None, Some(changes));
+    }
+
+    fn plan_scoped(
+        &mut self,
+        mode: SyncMode,
+        scope: Option<HashSet<String>>,
+        unattended: Option<usize>,
+    ) {
+        // One walk at a time: both panes' backends are already out at the
+        // first one, and a second would find stand-ins that refuse
+        // everything.
+        if self.planning_in_flight() {
+            self.status = "already planning; wait for it or stop it".into();
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
         if !mode.is_implemented() {
             self.status = format!(
                 "{} arrives in a later phase -- see docs/PLAN.md",
@@ -1848,44 +1918,207 @@ impl App {
             names
         };
 
-        // Split the array so both panes can be borrowed mutably at once.
-        let (first, second) = self.panes.split_at_mut(1);
-        let (source, dest) = if source_index == 0 {
-            (&mut first[0], &mut second[0])
-        } else {
-            (&mut second[0], &mut first[0])
+        let walk = {
+            let config = self.config.clone();
+            move |panes: &mut [Box<dyn Vfs>; 2], progress: &mut dyn progress::Progress| {
+                // Split so both backends can be borrowed mutably at once, and
+                // so each goes in by *role* while being lent and returned by
+                // pane index -- the direction decides which is which.
+                let (first, second) = panes.split_at_mut(1);
+                let (source, dest) = if source_index == 0 {
+                    (&mut first[0], &mut second[0])
+                } else {
+                    (&mut second[0], &mut first[0])
+                };
+
+                diff::plan_with_filters(
+                    diff::Endpoint {
+                        fs: source.as_mut(),
+                        root: &source_root,
+                        label: source_label.clone(),
+                    },
+                    diff::Endpoint {
+                        fs: dest.as_mut(),
+                        root: &dest_root,
+                        label: dest_label.clone(),
+                    },
+                    direction,
+                    &config,
+                    &filters,
+                    scope.as_ref(),
+                    progress,
+                )
+            }
         };
 
-        // Taken out for the duration rather than borrowed from `self`: the
-        // panes are already borrowed mutably just above, and the sink has to
-        // outlive that borrow to report from inside the walk.
-        let mut progress = std::mem::replace(
-            &mut self.progress,
-            Box::new(progress::Silent) as Box<dyn progress::Progress>,
-        );
-        progress.start(&format!("planning {}", mode.label()));
-
-        let mut plan = diff::plan_with_filters(
-            diff::Endpoint {
-                fs: source.vfs.as_mut(),
-                root: &source_root,
-                label: source_label,
+        self.start_walk(
+            format!("planning {}", mode.label()),
+            Planned::OneWay {
+                mode,
+                scoped_names,
+                unattended,
             },
-            diff::Endpoint {
-                fs: dest.vfs.as_mut(),
-                root: &dest_root,
-                label: dest_label,
-            },
-            direction,
-            &self.config,
-            &filters,
-            scope.as_ref(),
-            progress.as_mut(),
+            walk,
         );
+    }
 
-        progress.finish();
-        self.progress = progress;
+    /// Run a walk, on a worker thread where that buys anything.
+    ///
+    /// **Threaded when either pane has a session**, which is the case where a
+    /// single listing can hold the walk for as long as a socket's stall
+    /// timeout -- two minutes on a control connection -- and where doing that
+    /// on the thread that draws is indistinguishable from a hang.
+    ///
+    /// **Inline when neither does.** Two local panes cannot block on a
+    /// network; `read_dir` returns or it does not. A thread and a frame of
+    /// latency to save nothing is the same bad trade `Pane::begin_reload`
+    /// declines, and keeping the local case synchronous means the plan is
+    /// ready by the time the key press returns.
+    fn start_walk<W>(&mut self, label: String, next: Planned, walk: W)
+    where
+        W: FnOnce(&mut [Box<dyn Vfs>; 2], &mut dyn progress::Progress) -> Plan + Send + 'static,
+    {
+        if !self.panes.iter().any(|pane| pane.vfs.has_session()) {
+            let mut local = [
+                self.panes[0].lend("planning a sync"),
+                self.panes[1].lend("planning a sync"),
+            ];
+            let plan = walk(&mut local, &mut progress::Silent);
+            let [first, second] = local;
+            self.panes[0].take_back(first);
+            self.panes[1].take_back(second);
 
+            self.finish_plan(plan, next);
+            return;
+        }
+
+        let counts = Arc::new(progress::Counts::default());
+        let (answer, receiver) = mpsc::channel();
+
+        let mut lent = [
+            self.panes[0].lend("planning a sync"),
+            self.panes[1].lend("planning a sync"),
+        ];
+
+        // Detached, like the listing's thread and for the same reason:
+        // nothing waits for it. If the receiving end has gone -- lazysync is
+        // quitting -- the send fails and the thread drops both backends,
+        // closing sessions nobody is listening to.
+        let reporting = Arc::clone(&counts);
+        thread::spawn(move || {
+            let mut sink = progress::Shared::new(reporting);
+            let plan = walk(&mut lent, &mut sink);
+            let _ = answer.send((lent, plan));
+        });
+
+        self.status = format!("{label}...");
+        self.status_kind = StatusKind::Note;
+        self.planning = Some(Planning {
+            answer: receiver,
+            counts,
+            since: Instant::now(),
+            label,
+            next,
+        });
+    }
+
+    /// Whether a walk is out on a worker thread.
+    pub const fn planning_in_flight(&self) -> bool {
+        self.planning.is_some()
+    }
+
+    /// Ask the walk to stop. It notices at its next step.
+    pub fn stop_planning(&mut self) {
+        if let Some(planning) = &self.planning {
+            planning.counts.stop();
+            self.status = format!("stopping the {}...", planning.label);
+            self.status_kind = StatusKind::Answer;
+        }
+    }
+
+    /// What to say while a walk is out.
+    ///
+    /// The counts are the part that has to be true: a spinner on its own says
+    /// only that something is happening, and the question being asked of this
+    /// line is whether anything still is.
+    pub fn planning_status(&self) -> Option<String> {
+        let planning = self.planning.as_ref()?;
+
+        let directories = planning.counts.directories();
+        let entries = planning.counts.entries();
+        let waited = planning.since.elapsed().as_secs();
+
+        let mut line = format!("{}...", planning.label);
+        match (directories, entries) {
+            (_, 0) => {}
+            (0 | 1, entries) => line.push_str(&format!("  {entries} entries")),
+            (dirs, entries) => line.push_str(&format!("  {entries} entries in {dirs} directories")),
+        }
+        if waited > 0 {
+            line.push_str(&format!("  {waited}s"));
+        }
+        if let Some(stop) = self.keys_for(&[Action::Cancel]) {
+            line.push_str(&format!("  ({stop} to stop)"));
+        }
+
+        Some(line)
+    }
+
+    /// Take the backends back if the walk has landed. `true` once it has.
+    pub fn collect_plan(&mut self) -> bool {
+        let Some(planning) = &mut self.planning else {
+            return true;
+        };
+
+        match planning.answer.try_recv() {
+            Ok((lent, plan)) => {
+                let Some(planning) = self.planning.take() else {
+                    return true;
+                };
+                let [first, second] = lent;
+                self.panes[0].take_back(first);
+                self.panes[1].take_back(second);
+
+                self.finish_plan(plan, planning.next);
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            // The worker died without sending -- a panic in the walk. The
+            // backends went with it, so the panes are left holding stand-ins
+            // that refuse everything, and saying so is better than a browser
+            // that looks fine and answers nothing.
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.planning = None;
+                self.status = "the plan failed; reopen the connection".into();
+                self.status_kind = StatusKind::Problem;
+                true
+            }
+        }
+    }
+
+    /// What the walk produced, once it is back on the main thread.
+    fn finish_plan(&mut self, plan: Plan, next: Planned) {
+        match next {
+            Planned::OneWay {
+                mode,
+                scoped_names,
+                unattended,
+            } => self.finish_one_way(plan, mode, &scoped_names, unattended),
+            Planned::Bisync {
+                local_root,
+                remote_key,
+                first_run,
+            } => self.finish_bisync(plan, &local_root, &remote_key, first_run),
+        }
+    }
+
+    fn finish_one_way(
+        &mut self,
+        mut plan: Plan,
+        mode: SyncMode,
+        scoped_names: &[String],
+        unattended: Option<usize>,
+    ) {
         // The walk stopped itself: the session died part way through. The
         // plan covers whatever was read before that and nothing after, so it
         // is thrown away rather than shown -- the alternative is a window
@@ -1912,8 +2145,17 @@ impl App {
 
         safety::check(&mut plan, &self.config.safety);
 
+        // Watch mode decided to sync before any of this existed, and decides
+        // what to do with the result itself: `auto` applies without asking,
+        // `batch` opens the window. Split out because the rest of this
+        // function is about a plan somebody is looking at.
+        if let Some(changes) = unattended {
+            self.finish_watched(plan, mode, changes);
+            return;
+        }
+
         if plan.is_empty() && plan.unreadable.is_empty() {
-            let answer = nothing_to_do(mode, &scoped_names, plan.method, &self.config);
+            let answer = nothing_to_do(mode, scoped_names, plan.method, &self.config);
 
             // Marking a file and being told there is nothing to do is the one
             // case where the skipped list is the whole point of the window.
@@ -2045,35 +2287,49 @@ impl App {
         let snapshot = Snapshot::load(&local_root, &remote_key);
         let first_run = snapshot.is_first_run();
 
-        self.status = "planning bisync...".into();
+        let walk = {
+            let config = self.config.clone();
+            let local_root = local_root.clone();
+            move |panes: &mut [Box<dyn Vfs>; 2], progress: &mut dyn progress::Progress| {
+                let (first, second) = panes.split_at_mut(1);
+                bisync::plan(
+                    diff::Endpoint {
+                        fs: first[0].as_mut(),
+                        root: &local_root,
+                        label: side_label(0).to_string(),
+                    },
+                    diff::Endpoint {
+                        fs: second[0].as_mut(),
+                        root: &remote_root,
+                        label: side_label(1).to_string(),
+                    },
+                    &snapshot,
+                    &config,
+                    &filters,
+                    progress,
+                )
+            }
+        };
 
-        let mut progress = std::mem::replace(
-            &mut self.progress,
-            Box::new(progress::Silent) as Box<dyn progress::Progress>,
-        );
-        progress.start("planning bisync");
-
-        let (first, second) = self.panes.split_at_mut(1);
-        let mut plan = bisync::plan(
-            diff::Endpoint {
-                fs: first[0].vfs.as_mut(),
-                root: &local_root,
-                label: side_label(0).to_string(),
+        self.start_walk(
+            "planning bisync".to_string(),
+            Planned::Bisync {
+                local_root,
+                remote_key,
+                first_run,
             },
-            diff::Endpoint {
-                fs: second[0].vfs.as_mut(),
-                root: &remote_root,
-                label: side_label(1).to_string(),
-            },
-            &snapshot,
-            &self.config,
-            &filters,
-            progress.as_mut(),
+            walk,
         );
+    }
 
-        progress.finish();
-        self.progress = progress;
-
+    /// What a finished bisync walk turns into.
+    fn finish_bisync(
+        &mut self,
+        mut plan: Plan,
+        local_root: &Path,
+        remote_key: &str,
+        first_run: bool,
+    ) {
         // No snapshot in either case, for the same reason: a snapshot claims
         // the two trees were examined and agreed, and neither of these
         // examined more than part of one.
@@ -2096,22 +2352,14 @@ impl App {
             // what lets the *next* run tell a deletion from a creation. A
             // first bisync of two already-identical trees would otherwise
             // stay a first run for ever, never able to propagate a deletion.
-            self.store_snapshot(&local_root, &remote_key, &plan);
+            self.store_snapshot(local_root, remote_key, &plan);
             self.status = "nothing to bisync -- the trees already match".into();
             self.status_kind = StatusKind::Answer;
             return;
         }
 
-        self.plan_mode = SyncMode::Bisync;
-        self.bisync_snapshot = Some((local_root, remote_key));
-        self.plan_cursor = 0;
-        self.folded = if self.config.confirm.fold_skipped {
-            vec![Section::Skipped]
-        } else {
-            Vec::new()
-        };
-        self.plan = Some(plan);
-        self.screen = Screen::Confirm;
+        self.bisync_snapshot = Some((local_root.to_path_buf(), remote_key.to_string()));
+        self.open_plan(plan, SyncMode::Bisync);
 
         self.status = if first_run {
             // Said out loud, because the run behaves differently and the
@@ -2726,8 +2974,12 @@ impl App {
     pub fn step_watch(&mut self) {
         // Not while something else is already in front: opening a plan over a
         // plan, or over a transfer, would take the screen out from under a
-        // decision the user is in the middle of making.
-        if !matches!(self.screen, Screen::Browser) || self.transfer.is_some() {
+        // decision the user is in the middle of making. Nor while a walk is
+        // already out -- both panes' backends are with it.
+        if !matches!(self.screen, Screen::Browser)
+            || self.transfer.is_some()
+            || self.planning_in_flight()
+        {
             return;
         }
 
@@ -2746,49 +2998,61 @@ impl App {
         // would miss whatever the watcher dropped (inotify queues overflow)
         // and would make watch mode disagree with what `sp` does on the same
         // trees.
-        let mode = self.watch_mode();
         let profile_mode = self
             .active_profile
             .as_ref()
             .and_then(|name| self.config.profiles.get(name))
             .map_or(SyncMode::Push, |profile| profile.mode);
 
-        self.begin_sync(profile_mode);
+        // Over a remote this returns with the walk still running, and
+        // `finish_watched` is called when it lands. Over two local panes it
+        // has already been called by the time this does.
+        self.begin_sync_unattended(profile_mode, count);
+    }
+
+    /// What watch mode does with a plan nobody asked to see.
+    fn finish_watched(&mut self, plan: Plan, mode: SyncMode, changes: usize) {
+        // A walk that stopped itself or was stopped says so and does nothing
+        // else. Auto-applying half a plan is the one outcome worse than not
+        // syncing.
+        if plan.aborted.is_some() || plan.cancelled {
+            self.status = format!("{changes} change(s): the {} did not finish", mode.label());
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
 
         // Nothing to do after all: the change was to something excluded, or
         // it was already in agreement.
         //
-        // The second half of that test is why the window is dismissed rather
-        // than merely not acted on. A scoped plan with nothing in it but
-        // identical rows *opens* the window, so a row the comparison was too
-        // weak to call changed can be forced across -- right when somebody
-        // marked a file and pressed a key, and wrong here, where nobody
-        // pressed anything and marks left over in a pane are enough to scope
-        // the plan. A window appearing over the browser on its own, let alone
-        // an empty plan being auto-applied, is not what watch mode is for.
-        let nothing = match &self.plan {
-            None => true,
-            Some(plan) => plan.is_empty(),
-        };
-        if nothing {
-            self.plan = None;
-            self.screen = Screen::Browser;
-            self.status = format!("{count} change(s) seen, nothing to sync");
+        // An empty plan is dropped rather than shown. A scoped plan with
+        // nothing in it but identical rows *opens* the window, so a row the
+        // comparison was too weak to call changed can be forced across --
+        // right when somebody marked a file and pressed a key, and wrong
+        // here, where nobody pressed anything and marks left over in a pane
+        // are enough to scope the plan. A window appearing over the browser
+        // on its own, let alone an empty plan being auto-applied, is not what
+        // watch mode is for.
+        if plan.is_empty() {
+            self.status = format!("{changes} change(s) seen, nothing to sync");
+            self.status_kind = StatusKind::Note;
             return;
         }
-
-        let Some(plan) = &self.plan else { return };
 
         if plan.refusal.is_some() {
             // The safety rails apply in watch mode exactly as they do by
             // hand, and a refusal is the one thing that must never be
-            // auto-applied.
+            // auto-applied. Shown, so the refusal can be read.
+            self.open_plan(plan, mode);
             return;
         }
 
-        match mode {
+        let watch = self.watch_mode();
+        self.open_plan(plan, mode);
+
+        match watch {
             Watch::Auto => {
-                self.status = format!("{count} change(s): syncing");
+                self.status = format!("{changes} change(s): syncing");
+                self.status_kind = StatusKind::Note;
                 // Nobody saw this plan, which is exactly what the log needs
                 // to record: an unattended sync is a different event from a
                 // reviewed one.
@@ -2798,9 +3062,23 @@ impl App {
             // Batch and Off both leave the plan on screen. `Off` cannot reach
             // here, since the watcher would not have started.
             _ => {
-                self.status = format!("{count} change(s) since the last sync -- review and y");
+                self.status = format!("{changes} change(s) since the last sync -- review and y");
+                self.status_kind = StatusKind::Note;
             }
         }
+    }
+
+    /// Put a plan on screen, with the window's folding set up for it.
+    fn open_plan(&mut self, plan: Plan, mode: SyncMode) {
+        self.plan_mode = mode;
+        self.plan_cursor = 0;
+        self.folded = if self.config.confirm.fold_skipped && plan.scoped_to.is_none() {
+            vec![Section::Skipped]
+        } else {
+            Vec::new()
+        };
+        self.plan = Some(plan);
+        self.screen = Screen::Confirm;
     }
 
     /// Which executor the active profile asks for.
@@ -2940,7 +3218,12 @@ impl App {
         // under it would fail the transfer rather than delay it. The request
         // keeps until the transfer is done, which is when the panes wanted
         // re-reading anyway.
-        if self.transfer_is_active() {
+        //
+        // Nor while a plan is being walked, and there the reason is sharper:
+        // the backends are already lent out. A reload started now would hand
+        // a worker thread the `Parked` stand-in, list nothing through it, and
+        // then be overwritten when the walk puts the real one back.
+        if self.transfer_is_active() || self.planning_in_flight() {
             return;
         }
 
@@ -3315,6 +3598,14 @@ impl App {
     /// reason also satisfies the schedule and the two clocks cannot drift
     /// into pinging twice in a row.
     pub fn tick_keepalive(&mut self) {
+        // Not while a walk has the backends. A ping through a `Parked`
+        // stand-in fails by design, and failing a keepalive is how a
+        // reconnect gets started -- so this would tear down and rebuild a
+        // session that is busy being used, out on another thread.
+        if self.planning_in_flight() {
+            return;
+        }
+
         let Some(every) = self.config.connection.keepalive() else {
             return;
         };

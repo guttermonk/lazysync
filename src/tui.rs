@@ -8,19 +8,16 @@ use std::{
 use anyhow::Result;
 use ratatui::{
     crossterm::{
-        cursor,
         event::{self, DisableMouseCapture, Event, MouseButton, MouseEventKind},
-        execute, queue, terminal,
+        execute,
     },
     DefaultTerminal,
 };
 
 use crate::{
     app::App,
-    config::Palette,
     event::{Dispatch, Dispatcher},
-    keys::{Action, Keymaps, Mode, ModifiedKey},
-    sync::progress::{Flow, Progress, Step},
+    keys::{Action, ModifiedKey},
     ui::{self, Target},
 };
 
@@ -35,11 +32,6 @@ pub fn run(app: &mut App) -> Result<()> {
     // before unwinding, so a panic leaves a usable shell rather than a raw-mode
     // terminal with no echo.
     let mut terminal = ratatui::init();
-
-    // Where a tree walk reports to. `App` carries it so that planning can
-    // reach it from inside the borrow it holds on both panes; it defaults to
-    // reporting nothing, which is what every headless path keeps.
-    app.progress = Box::new(ScanSpinner::new(app.palette, &app.keymaps));
 
     let mouse = app.config.mouse && enable_mouse();
     let result = main_loop(&mut terminal, app, mouse);
@@ -98,14 +90,6 @@ fn disable_mouse() {
     let _ = execute!(io::stdout(), DisableMouseCapture);
 }
 
-/// The frames of the spinner, a dot orbiting a braille cell.
-const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-
-/// How often the scan line is repainted. Fast enough to read as motion,
-/// slow enough that a local tree of ten thousand files is not bottlenecked
-/// on `write`.
-const TICK: Duration = Duration::from_millis(80);
-
 /// How long the loop blocks for input per pass while a listing is out.
 ///
 /// It is a *block*, not a sleep: input wakes it immediately, so the only
@@ -113,204 +97,6 @@ const TICK: Duration = Duration::from_millis(80);
 /// screen noticing. Ten frames a second is more than enough for a seconds
 /// counter and keeps an idle wait off the CPU entirely.
 const LISTING_POLL: Duration = Duration::from_millis(100);
-
-/// Shows a tree walk's progress on the status row, and lets it be stopped.
-///
-/// **Why this writes escape sequences instead of rendering a frame.** The
-/// walk holds a mutable borrow of both panes for its whole run, so anything
-/// it calls back into cannot also have `&mut App` -- and without that there
-/// is no way to render the UI. What is possible is overwriting one row of a
-/// screen that is otherwise standing still, which is all this does.
-///
-/// **Which leaves a debt.** ratatui renders by diffing against its own idea
-/// of what is on screen, and that idea does not include a row written around
-/// it -- so the row is never repainted, and whatever the scan left there
-/// stays. The clean-up used to be a `Terminal::clear` beside the one call
-/// that starts a scan from a keystroke, which missed the two that do not go
-/// through it: watch mode steps straight off the main loop, and Enter on a
-/// file plans a sync through an action nothing marks as blocking. Both left
-/// `planning push...` and a stopped spinner on screen for ever, over an
-/// application that was alive and answering keys the whole time. So the debt
-/// is recorded here instead, and the loop settles it -- see
-/// [`Progress::take_screen_debt`].
-///
-/// That trade is worth naming: it is a consequence of planning being one
-/// blocking call. A walk that yielded would need none of this, and would get
-/// a working browser underneath it rather than a frozen one.
-struct ScanSpinner {
-    palette: Palette,
-    /// What the walk is doing, e.g. `planning push`.
-    label: String,
-    /// Keys that stop it, and how to spell the first of them.
-    cancel: Vec<ModifiedKey>,
-    cancel_hint: String,
-
-    directories: usize,
-    entries: usize,
-    frame: usize,
-    painted: Option<Instant>,
-    stopped: bool,
-    /// Whether a row has been written that ratatui does not know about.
-    ///
-    /// Not the same question as "has this ever painted": it is cleared by
-    /// whoever repaints, and set again by the next scan. See
-    /// [`Progress::take_screen_debt`].
-    screen_debt: bool,
-}
-
-impl ScanSpinner {
-    fn new(palette: Palette, keymaps: &Keymaps) -> Self {
-        // The browser's own cancel keys, so the way to stop a scan is the
-        // way to cancel anything else -- Esc, or `ctrl+c` for a keymap that
-        // gave Esc to its multiplexer.
-        let combos = keymaps.get(Mode::Browser).combos_for(Action::Cancel);
-        let cancel: Vec<ModifiedKey> = combos
-            .iter()
-            .filter(|combo| combo.len() == 1)
-            .map(|combo| combo.0[0])
-            .collect();
-
-        let cancel_hint = cancel.first().map(ToString::to_string).unwrap_or_default();
-
-        Self {
-            palette,
-            label: String::new(),
-            cancel,
-            cancel_hint,
-            directories: 0,
-            entries: 0,
-            frame: 0,
-            painted: None,
-            stopped: false,
-            screen_debt: false,
-        }
-    }
-
-    /// Take whatever input has arrived, and report whether it says stop.
-    ///
-    /// Everything else is dropped on purpose. Keys pressed at a frozen screen
-    /// were pressed at a screen the user could not see the state of, and
-    /// replaying them afterwards -- which is what happened while they sat in
-    /// the terminal's buffer -- moves the cursor somewhere nobody chose.
-    fn drain_input(&mut self) -> bool {
-        while event::poll(Duration::ZERO).unwrap_or(false) {
-            let Ok(Event::Key(key)) = event::read() else {
-                continue;
-            };
-            let Some(key) = ModifiedKey::from_event(key) else {
-                continue;
-            };
-            if self.cancel.contains(&key) {
-                self.stopped = true;
-            }
-        }
-
-        self.stopped
-    }
-
-    /// The line as the user reads it.
-    ///
-    /// Separated from the writing so that what it says can be tested without
-    /// a terminal -- the counts are the part that has to be true.
-    fn line(&self) -> String {
-        let counted = match (self.directories, self.entries) {
-            (_, 0) => String::new(),
-            (1, entries) => format!("  {entries} entries"),
-            (dirs, entries) => format!("  {entries} entries in {dirs} directories"),
-        };
-
-        // Left out rather than written without a key, like every other hint:
-        // a keymap with no Cancel has no way to stop a scan, and saying so
-        // would mean naming a key that does nothing.
-        let stop = if self.cancel_hint.is_empty() {
-            String::new()
-        } else {
-            format!("  ({} to stop)", self.cancel_hint)
-        };
-
-        format!(
-            " {} {}...{counted}{stop} ",
-            SPINNER[self.frame % SPINNER.len()],
-            self.label,
-        )
-    }
-
-    fn paint(&mut self) {
-        // A terminal that will not say how tall it is cannot be written to at
-        // a known row, so nothing is written and nothing is owed.
-        let Ok((_, rows)) = terminal::size() else {
-            return;
-        };
-
-        self.paint_to(&mut io::stdout(), rows);
-    }
-
-    /// The writing itself, to any sink.
-    ///
-    /// Split out for the same reason [`Self::line`] is: a test can then
-    /// exercise the real path -- including the debt it records -- without
-    /// needing a terminal to be attached, and without escape sequences
-    /// landing in the test runner's output. The sequences bypass Rust's
-    /// output capture, since they go to the file descriptor rather than
-    /// through `print!`.
-    fn paint_to(&mut self, out: &mut impl io::Write, rows: u16) {
-        use ratatui::{backend::IntoCrossterm, crossterm::style};
-
-        // Recorded before the write rather than after it, because a partial
-        // write dirties the row just as thoroughly as a whole one.
-        self.screen_debt = true;
-
-        let line = self.line();
-        let _ = queue!(
-            out,
-            cursor::MoveTo(0, rows.saturating_sub(1)),
-            terminal::Clear(terminal::ClearType::CurrentLine),
-            style::SetBackgroundColor(self.palette.status_bg.into_crossterm()),
-            style::SetForegroundColor(self.palette.accent.into_crossterm()),
-            style::Print(line),
-            style::ResetColor,
-        );
-        let _ = out.flush();
-    }
-}
-
-impl Progress for ScanSpinner {
-    fn start(&mut self, label: &str) {
-        self.label = label.to_string();
-        self.directories = 0;
-        self.entries = 0;
-        self.frame = 0;
-        self.stopped = false;
-        self.painted = None;
-    }
-
-    fn step(&mut self, step: Step<'_>) -> Flow {
-        match step {
-            Step::Directory(_) => self.directories += 1,
-            Step::Entry => self.entries += 1,
-        }
-
-        // Rate-limited, because this runs once per entry. The counters above
-        // are not: they are what makes the line say something true even when
-        // the spinner has not moved.
-        if self.painted.is_some_and(|painted| painted.elapsed() < TICK) {
-            return Flow::Continue;
-        }
-        self.painted = Some(Instant::now());
-        self.frame += 1;
-
-        if self.drain_input() {
-            return Flow::Cancel;
-        }
-
-        self.paint();
-        Flow::Continue
-    }
-
-    fn take_screen_debt(&mut self) -> bool {
-        std::mem::take(&mut self.screen_debt)
-    }
-}
 
 /// The last press, for telling a double click from two single ones.
 #[derive(Default)]
@@ -386,20 +172,6 @@ fn main_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> Resu
     let mut clicks = Clicks::default();
 
     while !app.should_quit {
-        // A scan paints its own status row behind ratatui's back, so the next
-        // frame has to be a full one rather than a diff against a buffer that
-        // never knew about it.
-        //
-        // Here rather than beside the scan, because a scan can start from
-        // places that do not go through `act` at all -- watch mode steps
-        // straight off this loop -- and one that forgot to clear up left
-        // `planning push...` on the status row for ever. The application
-        // underneath was alive and answering keys; the row was a lie, and an
-        // unmoving spinner next to "(ctrl+c to stop)" reads as a hang.
-        if app.progress.take_screen_debt() {
-            terminal.clear()?;
-        }
-
         // Any reload that was asked for is started here, before the draw, so
         // a pane that has moved shows that it is listing rather than one
         // stale frame of the directory it has already left. Between
@@ -422,6 +194,27 @@ fn main_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> Resu
             while event::poll(Duration::ZERO)? {
                 handle(terminal, app, &mut dispatcher, &mut clicks, event::read()?)?;
             }
+            continue;
+        }
+
+        // A plan being walked is pumped the same way. It is the longest thing
+        // lazysync does -- every directory on both sides, a round trip each
+        // over a remote -- and it used to run on this thread, which is what
+        // made a slow server and a hung application look identical. Now the
+        // draw above keeps the screen alive, the status line counts
+        // directories as they land, and the stop key is read while the walk
+        // is inside a listing rather than only between them.
+        //
+        // Both backends are genuinely on another thread, so only quitting and
+        // stopping are accepted. Everything else would reach a `Parked` that
+        // refuses it.
+        if app.planning_in_flight() {
+            if event::poll(LISTING_POLL)? {
+                if let Some(event) = quit_or_stop(app, &mut dispatcher, event::read()?) {
+                    tracing::debug!("{event:?} ignored: a plan is being walked");
+                }
+            }
+            app.collect_plan();
             continue;
         }
 
@@ -573,18 +366,13 @@ fn act(terminal: &mut DefaultTerminal, app: &mut App, action: Action) -> Result<
     if blocks {
         // Whatever was typed at a screen that could not redraw is dropped
         // rather than delivered. It would otherwise all arrive at once the
-        // moment the scan finished, and a burst of held-down `j` replayed
+        // moment the work finished, and a burst of held-down `j` replayed
         // into a pane whose contents have just changed lands the cursor
         // somewhere nobody chose.
         while event::poll(Duration::ZERO)? {
             let _ = event::read()?;
         }
     }
-
-    // The screen the scan wrote on is repaired by the main loop, which asks
-    // the progress sink whether it owes one -- see `Progress::take_screen_debt`.
-    // Doing it here as well would only clear twice, and would still miss the
-    // scans that never reach this function.
 
     Ok(())
 }
@@ -601,6 +389,32 @@ fn act(terminal: &mut DefaultTerminal, app: &mut App, action: Action) -> Result<
 /// Everything else is swallowed and handed back for the log. Acting on it
 /// would mean reaching for a backend that is not there, and queueing it would
 /// mean a keystroke landing on a directory the user can no longer see.
+/// Like [`quit_only`], plus the key that stops a walk.
+///
+/// Stopping has to be available *during* the walk rather than after it --
+/// that is most of the point of running it on a thread -- and it is the one
+/// other key that is safe while both backends are lent out: it sets a flag
+/// the walk reads, and touches nothing the walk owns.
+fn quit_or_stop(app: &mut App, dispatcher: &mut Dispatcher, raw: Event) -> Option<Event> {
+    let Event::Key(key) = raw else {
+        return Some(raw);
+    };
+
+    let pressed = ModifiedKey::from_event(key)?;
+
+    match dispatcher.key(app.mode(), &app.keymaps, pressed) {
+        Dispatch::Act(Action::Quit) => {
+            app.should_quit = true;
+            None
+        }
+        Dispatch::Act(Action::Cancel) => {
+            app.stop_planning();
+            None
+        }
+        _ => Some(Event::Key(key)),
+    }
+}
+
 fn quit_only(app: &mut App, dispatcher: &mut Dispatcher, raw: Event) -> Option<Event> {
     let Event::Key(key) = raw else {
         return Some(raw);
@@ -805,159 +619,6 @@ mod tests {
             );
             assert!(!app.should_quit, "{key} is not a quit");
         }
-    }
-
-    fn spinner() -> ScanSpinner {
-        let palette = crate::config::Theme::default().palette().unwrap();
-        ScanSpinner::new(palette, &Keymaps::default())
-    }
-
-    /// What the line says has to be true: the counts are the evidence that
-    /// something is happening, and the spinner alone cannot carry that.
-    #[test]
-    fn the_scan_line_reports_what_has_been_walked() {
-        let mut spinner = spinner();
-        spinner.start("planning push");
-
-        assert!(
-            spinner.line().contains("planning push..."),
-            "{}",
-            spinner.line()
-        );
-
-        spinner.directories = 37;
-        spinner.entries = 418;
-        let line = spinner.line();
-
-        assert!(line.contains("418 entries in 37 directories"), "{line}");
-        assert!(line.contains("to stop"), "the way out is named: {line}");
-    }
-
-    /// The freeze that was not a freeze.
-    ///
-    /// A scan writes the status row with escape sequences, which ratatui's
-    /// renderer knows nothing about, so it never diffs that row back. The
-    /// clean-up used to live in `act` -- and two paths reach a scan without
-    /// passing through it: watch mode steps straight off the main loop, and
-    /// Enter on a file plans a sync through an action `working_on` does not
-    /// call blocking. Either one left `planning push...` and a stopped
-    /// spinner on screen for ever, over an application that was alive and
-    /// answering keys the whole time.
-    ///
-    /// So the debt is recorded by the thing that incurs it, and the loop
-    /// settles it wherever the scan came from.
-    #[test]
-    fn a_scan_that_painted_owes_the_screen_a_full_repaint() {
-        let mut spinner = spinner();
-
-        assert!(
-            !spinner.take_screen_debt(),
-            "nothing has been painted, so nothing is owed"
-        );
-
-        spinner.start("planning push");
-        spinner.directories = 31;
-        spinner.entries = 619;
-        let mut screen = Vec::new();
-        spinner.paint_to(&mut screen, 24);
-
-        assert!(spinner.take_screen_debt(), "the status row was written on");
-        assert!(
-            String::from_utf8_lossy(&screen).contains("619 entries in 31 directories"),
-            "and what it wrote is the line it reports"
-        );
-    }
-
-    /// Taken, not read. A sink that kept saying yes would have the screen
-    /// cleared on every frame for the rest of the session.
-    #[test]
-    fn the_debt_is_settled_by_whoever_collects_it() {
-        let mut spinner = spinner();
-
-        spinner.start("planning pull");
-        spinner.paint_to(&mut Vec::new(), 24);
-
-        assert!(spinner.take_screen_debt());
-        assert!(
-            !spinner.take_screen_debt(),
-            "one repaint settles it; asking again must not ask for another"
-        );
-    }
-
-    /// And a sink that never touches a terminal owes nothing, which is what
-    /// keeps `lazysync sync --yes` from needing one.
-    #[test]
-    fn a_silent_sink_owes_the_screen_nothing() {
-        let mut silent = crate::sync::progress::Silent;
-
-        silent.start("planning push");
-        silent.step(Step::Entry);
-        silent.finish();
-
-        assert!(!silent.take_screen_debt());
-    }
-
-    /// Nothing walked yet is not "0 entries": a count of zero on screen is a
-    /// claim, and at that point nothing has been counted.
-    #[test]
-    fn a_scan_that_has_not_counted_anything_says_nothing_about_counts() {
-        let mut spinner = spinner();
-        spinner.start("planning pull");
-
-        let line = spinner.line();
-        assert!(!line.contains("entries"), "{line}");
-        assert!(line.contains("planning pull..."), "{line}");
-    }
-
-    /// One directory is the common case for a flat tree, and "in 1
-    /// directories" is the kind of thing that makes a program look unfinished.
-    #[test]
-    fn a_single_directory_is_not_pluralised_badly() {
-        let mut spinner = spinner();
-        spinner.start("planning push");
-        spinner.directories = 1;
-        spinner.entries = 9;
-
-        let line = spinner.line();
-        assert!(line.contains("9 entries"), "{line}");
-        assert!(!line.contains("directories"), "{line}");
-    }
-
-    /// The glyph has to move, or it is a picture of a spinner rather than one.
-    #[test]
-    fn the_spinner_advances_frame_by_frame() {
-        let mut spinner = spinner();
-        spinner.start("planning push");
-
-        let first = spinner.line();
-        spinner.frame += 1;
-        assert_ne!(first, spinner.line());
-
-        // And it wraps rather than running off the end of the frame list.
-        spinner.frame = SPINNER.len() * 3;
-        assert_eq!(spinner.line(), first);
-    }
-
-    /// A keymap with no cancel key is offered no way to stop, rather than
-    /// being told to press something that does nothing.
-    #[test]
-    fn a_scan_with_no_cancel_key_does_not_offer_one() {
-        use crate::keys::{Keymap, KeymapSection};
-        use std::collections::BTreeMap;
-
-        let maps = Keymaps::resolve(&BTreeMap::from([(
-            Mode::Browser,
-            KeymapSection {
-                base: Some(Keymap(Vec::new())),
-                ..Default::default()
-            },
-        )]));
-
-        let palette = crate::config::Theme::default().palette().unwrap();
-        let mut spinner = ScanSpinner::new(palette, &maps);
-        spinner.start("planning push");
-
-        assert!(!spinner.line().contains("to stop"), "{}", spinner.line());
     }
 
     /// A chord in progress must not be abandoned because the *watcher's*
