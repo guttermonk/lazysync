@@ -11,7 +11,7 @@ use ratatui::{
 use super::{format_size, shorten_path, HitMap, Target};
 use crate::{
     app::App,
-    browser::{Pane, PaneState},
+    browser::{sync_browse, Pane, PaneState},
     config::Palette,
     vfs::{Entry, EntryKind},
 };
@@ -246,11 +246,17 @@ fn placeholder(pane: &Pane, width: u16) -> Option<String> {
             // The path relative to the anchor, not the absolute one. It is
             // both shorter and the more useful fact: the absolute path is
             // already in the title, and what you want to know here is which
-            // part of the shared tree is missing.
-            pane.relative_to_sync_root().map_or_else(
-                || shorten_path(&pane.path().display().to_string(), room),
-                |relative| relative.display().to_string(),
-            )
+            // part of the shared tree is missing. Above the anchor that reads
+            // `../www`, which says the same thing about a pane that climbed
+            // out of the paired root.
+            {
+                let relative = sync_browse::relative_position(pane);
+                if relative.as_os_str().is_empty() {
+                    shorten_path(&pane.path().display().to_string(), room)
+                } else {
+                    relative.display().to_string()
+                }
+            }
         )),
         PaneState::Failed(message) => Some(format!("  {message}")),
         // The rows underneath belong to the directory we have *left*, so they

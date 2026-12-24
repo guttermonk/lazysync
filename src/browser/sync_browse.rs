@@ -104,7 +104,7 @@ pub fn follow(leader: &mut Pane, follower: &mut Pane, on_missing: OnMissing) -> 
     // everywhere else, so a directory the other side does not have under that
     // name ghosts -- and backing out of it re-couples, exactly as it does
     // below the root.
-    let relative = relative_path(&leader.sync_root, leader.path());
+    let relative = relative_position(leader);
 
     // Up past the follower's own filesystem root is the one ascent with no
     // answer. It holds, keeping the pairing, which is what makes coming back
@@ -276,21 +276,45 @@ pub fn anchor_both(panes: &mut [Pane; 2]) {
     }
 }
 
-/// Whether the panes currently sit at the same relative path.
+/// Where this pane stands relative to its own anchor, `..` included.
+///
+/// The question [`follow`] answers for the leader, asked about one pane on
+/// its own -- which is what the status bar, the pane titles and union view
+/// need, and what keeps all four agreeing about where the panes are.
+///
+/// [`Pane::relative_to_sync_root`] is the stricter form: it answers `None`
+/// above the anchor, which is the right answer to "is this inside the paired
+/// tree" and the wrong one to "where is this, relative to the pairing".
+pub fn relative_position(pane: &Pane) -> PathBuf {
+    relative_path(&pane.sync_root, pane.path())
+}
+
+/// Whether the panes are where synchronized browsing would put them.
+///
+/// Above the paired roots as well as below them. Both panes one level up and
+/// in a directory of the same name are `../www` and `../www`: in step, moving
+/// together, and the status bar used to badge that as a desync because the
+/// test it ran -- strip the anchor off, require both to succeed -- cannot
+/// describe a pane above its own root at all.
+///
+/// Asked in both directions rather than by comparing the two relative paths,
+/// because above the roots they are not required to agree: a follower sent to
+/// `<its root>/../x` can land back *on* its own root, where its own relative
+/// path is empty while the leader's is `../x`. One pane standing exactly
+/// where a follow would leave it is the fact the badge is about, and it is
+/// true from whichever side asks.
 pub fn in_step(panes: &[Pane; 2]) -> bool {
-    match (
-        panes[0].relative_to_sync_root(),
-        panes[1].relative_to_sync_root(),
-    ) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    }
+    let would_be = |leader: &Pane, follower: &Pane| {
+        resolve(&follower.sync_root, &relative_position(leader)).as_deref() == Some(follower.path())
+    };
+
+    would_be(&panes[0], &panes[1]) || would_be(&panes[1], &panes[0])
 }
 
 /// The relative path both panes are on, for the status bar.
 pub fn common_relative(panes: &[Pane; 2]) -> Option<PathBuf> {
-    let a = panes[0].relative_to_sync_root()?;
-    let b = panes[1].relative_to_sync_root()?;
+    let a = relative_position(&panes[0]);
+    let b = relative_position(&panes[1]);
     (a == b).then_some(a)
 }
 
@@ -298,9 +322,12 @@ pub fn common_relative(panes: &[Pane; 2]) -> Option<PathBuf> {
 ///
 /// Used by union view, where the row under the cursor may exist on only one
 /// side: the other pane still needs a path to ghost at.
+///
+/// `None` only where there is genuinely no such path: the other pane would
+/// have to climb above its own filesystem root to get there.
 pub fn counterpart_path(from: &Pane, to: &Pane, name: &str) -> Option<PathBuf> {
-    let relative = from.relative_to_sync_root()?;
-    Some(to.sync_root.join(relative).join(name))
+    let relative = relative_position(from);
+    Some(resolve(&to.sync_root, &relative)?.join(name))
 }
 
 /// Whether `path` is inside `root`.
@@ -529,6 +556,52 @@ mod tests {
         assert_eq!(right.path(), right_parent);
         assert_eq!(left.sync_root, left_anchor, "the pairing must survive");
         assert_eq!(right.sync_root, right_anchor);
+    }
+
+    /// Two panes that climbed out of the paired root together are in step.
+    ///
+    /// The reported case, and the status bar is where it showed: a local pane
+    /// and a remote both standing in `www/` one level above their anchors,
+    /// moving together, listing the same names -- badged `SYNC ⚠`, which
+    /// claims the panes have come apart. The test behind the badge stripped
+    /// the anchor off each path and required both to succeed, and no pane
+    /// above its own anchor can answer that.
+    #[test]
+    fn panes_that_climbed_out_of_the_root_together_are_in_step() {
+        let (_dir, mut panes) = trees();
+        anchor_both(&mut panes);
+
+        {
+            let [left, right] = &mut panes;
+            left.parent().unwrap();
+            assert!(matches!(
+                follow(left, right, OnMissing::Ghost),
+                Followed::Moved(_)
+            ));
+        }
+
+        assert!(
+            in_step(&panes),
+            "both panes are one level above their roots"
+        );
+        assert_eq!(common_relative(&panes).unwrap(), Path::new(".."));
+
+        // And down into a directory above the roots, which is where the two
+        // sides are matched by name -- `www` in the report.
+        fs::create_dir(_dir.path().join("shared")).unwrap();
+        {
+            let [left, right] = &mut panes;
+            left.reload();
+            enter(left, "shared");
+            assert!(matches!(
+                follow(left, right, OnMissing::Ghost),
+                Followed::Moved(_)
+            ));
+            assert_eq!(right.path(), _dir.path().join("shared"));
+        }
+
+        assert!(in_step(&panes), "still moving together, still in step");
+        assert_eq!(common_relative(&panes).unwrap(), Path::new("../shared"));
     }
 
     /// Up past the follower's own root is the one ascent with no answer.
