@@ -277,6 +277,12 @@ to it. And if you mark a file, press `sp` and there is nothing to do, the
 window opens on that row rather than answering in the status line: you marked
 it for a reason, and "already in sync" with no way to disagree is a dead end.
 
+**A plan built from marks never folds its identical list** either, whatever
+`confirm.fold_skipped` says. That setting is for keeping two hundred `=` rows
+out of the way of the destructive part of a plan; a scoped plan has no such
+list, and the row behind the fold is the file you marked and are asking
+about.
+
 **What a backend cannot carry over is said once, above the rows.** FTP cannot
 set a timestamp and S3 has no mode bits — properties of the destination, not
 of any one file, so repeating them per row spent the width on the same

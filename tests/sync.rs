@@ -677,6 +677,68 @@ fn a_marked_file_judged_identical_opens_the_window_so_it_can_be_forced() {
     );
 }
 
+/// The reported case: three files marked, two in the overwrite list and the
+/// third behind a fold.
+///
+/// `confirm.fold_skipped` keeps a long identical list out of the way of the
+/// actionable part of a plan, and a scoped plan has no such list -- every row
+/// in it is a file somebody marked. Folding the one judged identical hides
+/// the answer to the question the keystroke asked, and with it the only way
+/// to send the file anyway.
+#[test]
+fn a_scoped_plan_never_folds_away_a_marked_file() {
+    let mut h = Harness::new(Config::default());
+    assert!(
+        h.app.config.confirm.fold_skipped,
+        "the fold is the default this is about"
+    );
+
+    write(&h.left().join("common.css"), "changed a lot", 2_000_000);
+    write(&h.right().join("common.css"), "shorter", 1_000_000);
+    write(&h.left().join("product.css"), "changed too", 2_000_000);
+    write(&h.right().join("product.css"), "short", 1_000_000);
+    // Same size, same time: identical as far as the comparison can tell.
+    write(&h.left().join("site.css"), "AAAA", 1_000_000);
+    write(&h.right().join("site.css"), "BBBB", 1_000_000);
+    h.refresh();
+
+    h.press("ma"); // mark everything
+    h.press("sp");
+
+    assert_eq!(h.app.screen, Screen::Confirm, "{}", h.app.status);
+    assert!(
+        !h.app.folded.contains(&Section::Skipped),
+        "a marked file must not be behind a fold"
+    );
+    assert!(
+        h.app.status.contains("already in sync") && h.app.status.contains("anyway"),
+        "and the status line says what to press: {}",
+        h.app.status
+    );
+
+    // The row is reachable and forcible without unfolding anything first.
+    h.select_row("site.css");
+    h.space();
+    h.apply();
+
+    assert_eq!(
+        fs::read_to_string(h.right().join("site.css")).unwrap(),
+        "AAAA"
+    );
+}
+
+/// An unscoped plan still folds: that is what the setting is for.
+#[test]
+fn a_whole_directory_plan_still_folds_its_identical_list() {
+    let mut h = Harness::new(Config::default());
+    fixture(&h);
+    h.refresh();
+
+    h.press("sp");
+
+    assert!(h.app.folded.contains(&Section::Skipped));
+}
+
 /// Forcing is a toggle: the second press puts the row back where it was.
 #[test]
 fn a_forced_row_can_be_put_back() {

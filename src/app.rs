@@ -1932,16 +1932,43 @@ impl App {
             return;
         }
 
+        // `fold_skipped` keeps a long identical list out of the way of the
+        // actionable part of a plan. A *scoped* plan has no such list: every
+        // row in it is a file somebody marked, and the one judged identical
+        // is the one they are most likely to be asking about -- they marked
+        // three files, two are in front of them, and the third is behind a
+        // fold whose heading says "identical" about a file they just edited.
+        // Folding it there hides the answer to the question the keystroke
+        // asked.
+        let scoped = plan.scoped_to.is_some();
+        let skipped = plan.count(Section::Skipped);
+
         self.plan_mode = mode;
         self.plan_cursor = 0;
-        self.folded = if self.config.confirm.fold_skipped {
+        self.folded = if self.config.confirm.fold_skipped && !scoped {
             vec![Section::Skipped]
         } else {
             Vec::new()
         };
         self.plan = Some(plan);
         self.screen = Screen::Confirm;
-        self.status.clear();
+
+        // And say so, because the row is now on screen but its heading reads
+        // "Skipped, identical", which is the window agreeing that nothing
+        // will happen to it rather than offering the way out.
+        self.status = match (scoped, skipped) {
+            (true, 0) => String::new(),
+            (true, 1) => format!(
+                "1 marked item is already in sync -- {} sends it anyway",
+                self.force_key()
+            ),
+            (true, many) => format!(
+                "{many} marked items are already in sync -- {} sends them anyway",
+                self.force_key()
+            ),
+            _ => String::new(),
+        };
+        self.status_kind = StatusKind::Answer;
     }
 
     /// The window line of the first row judged identical, for the cursor.
