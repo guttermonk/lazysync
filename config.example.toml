@@ -160,6 +160,12 @@ leader = "focused"
 #   "stay"   -- hold position and show a desynced badge in the status bar
 #   "create" -- create the directory
 #   "ask"    -- prompt each time
+#
+# This applies above the paired roots as well as below them. Going up takes
+# the follower up the same number of levels from its own root, so backing out
+# of a local `.../private` paired with `/private` leaves the panes on the
+# directory above each -- and since the anchors are never moved by navigating,
+# walking back in puts each pane on its own root again.
 on_missing = "ghost"
 
 # Merge both panes' listings into one logical set, marking each row L

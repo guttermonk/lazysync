@@ -197,6 +197,66 @@ fn capital_s_turns_on_synchronized_browsing_and_both_panes_move() {
     );
 }
 
+/// Backing out of the paired root takes the other pane up with it.
+///
+/// The reported case: a local tree paired with a server's `/private`. Pressing
+/// the parent key moved the local pane to the project root and left the remote
+/// sitting inside `private/`, two directories away from anything the other
+/// pane was showing. Going up is the one relative move both sides can always
+/// make, so the follower makes it too -- and the anchors are untouched, so
+/// walking back in lands it on its own root again.
+#[test]
+fn backing_out_of_the_paired_root_takes_the_other_pane_up_too() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [
+        "site/sandbox/private/config",
+        "site/sandbox/www",
+        "server/private/config",
+        "server/public_html",
+    ] {
+        fs::create_dir_all(dir.path().join(path)).unwrap();
+    }
+
+    let mut h = Harness {
+        app: App::new(
+            Config::default(),
+            dir.path().join("site/sandbox/private"),
+            dir.path().join("server/private"),
+        )
+        .unwrap(),
+        dispatcher: Dispatcher::new(Duration::from_millis(500)),
+    };
+
+    h.press("S");
+    h.press("h");
+
+    assert!(h.left().ends_with("site/sandbox"), "{:?}", h.left());
+    assert!(
+        h.right().ends_with("server"),
+        "the follower climbs with the leader: {:?}",
+        h.right()
+    );
+    assert!(!h.app.panes[1].is_ghost());
+
+    // Back into the paired root, which re-couples on the anchors rather than
+    // on the name that was just typed.
+    h.select("private");
+    h.press("l");
+    assert!(h.right().ends_with("server/private"), "{:?}", h.right());
+
+    // Above the roots the correspondence is by name, so a directory only one
+    // side has ghosts -- and unwinds -- exactly as it does below them.
+    h.press("h");
+    h.select("www");
+    h.press("l");
+    assert!(h.app.panes[1].is_ghost(), "{:?}", h.right());
+    assert!(h.right().ends_with("server/www"), "{:?}", h.right());
+
+    h.press("h");
+    assert!(!h.app.panes[1].is_ghost(), "backing out re-couples");
+    assert!(h.right().ends_with("server"), "{:?}", h.right());
+}
+
 /// The asymmetric case. Entering a directory the other side lacks must ghost
 /// rather than desync, and backing out must re-couple with no intervention.
 #[test]

@@ -332,6 +332,21 @@ impl Row {
         matches!(self.resolution, Some(Resolution::Pending))
     }
 
+    /// Whether this row transfers despite the comparison finding no
+    /// difference -- the user overrode it in the window.
+    ///
+    /// Derived rather than stored, because an overwrite whose reason says the
+    /// two sides match can only have got that way by being forced. A `forced`
+    /// flag would be a second place to ask the same question, and the two
+    /// could disagree.
+    ///
+    /// This is what makes an unforce possible, and it is the state the window
+    /// has to label: a row sitting under "Overwrite" with `same size, times
+    /// not kept` beside it would otherwise look like a bug.
+    pub const fn is_forced(&self) -> bool {
+        matches!(self.action, Action::Overwrite) && !self.reason.differs()
+    }
+
     /// Whether applying this row moves any bytes.
     ///
     /// A conflict resolved to [`Resolution::Skip`] does not, which is the
@@ -556,6 +571,60 @@ impl Plan {
         if let Some(row) = self.rows.get_mut(index) {
             row.included = !row.included;
         }
+    }
+
+    /// Transfer a row the comparison called identical, or put a forced one
+    /// back.
+    ///
+    /// **Why this exists.** The comparison is sometimes weaker than the
+    /// question being asked of it. Over FTP it degrades to size alone -- the
+    /// protocol cannot set a timestamp, so comparing times would mark every
+    /// uploaded file as changed on the next run -- and an edit that leaves
+    /// the byte count the same is then invisible. The user can see with their
+    /// own eyes that the file changed; without this they had to delete the
+    /// remote copy or pad the local one to get it across.
+    ///
+    /// The row changes section, from "Skipped, identical" to "Overwrite",
+    /// rather than growing a flag that keeps it where it was. A heading is a
+    /// claim about its rows, and a file about to be overwritten does not
+    /// belong under one that says nothing will happen to it. Everything
+    /// downstream -- the totals, the executor, the audit log -- already reads
+    /// the action, so nothing else has to learn about forcing.
+    ///
+    /// The *reason* is left alone, which is what [`Row::is_forced`] reads to
+    /// find its way back and what the window shows to say why a row nothing
+    /// appears to be wrong with is being sent anyway.
+    ///
+    /// Returns whether anything changed: rows that genuinely differ are not
+    /// something to force, and `space` keeps its ordinary include/exclude
+    /// meaning on them.
+    pub fn force(&mut self, index: usize) -> bool {
+        let Some(row) = self.rows.get_mut(index) else {
+            return false;
+        };
+
+        match row.action {
+            Action::Skip => {
+                row.action = Action::Overwrite;
+                // A row excluded while it was a skip -- `space` on it does
+                // nothing visible, but `v` inverts everything -- would
+                // otherwise arrive in the Overwrite section already struck
+                // through, which is not what the keystroke asked for.
+                row.included = true;
+                true
+            }
+            Action::Overwrite if !row.reason.differs() => {
+                row.action = Action::Skip;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether anything was judged identical, so the window can be worth
+    /// opening on a plan with nothing else in it.
+    pub fn has_skipped(&self) -> bool {
+        self.rows.iter().any(|r| r.action == Action::Skip)
     }
 
     /// Include or exclude every reviewable row.
@@ -889,6 +958,75 @@ mod tests {
         assert_eq!(row.action, Action::Skip);
         assert!(!row.needs_review());
         assert_eq!(row.bytes(), 0);
+    }
+
+    /// Forcing moves a row out of the skipped list and back, and everything
+    /// downstream reads the action -- so the totals and the executor follow
+    /// without being told about forcing at all.
+    #[test]
+    fn a_skipped_row_can_be_forced_across_and_back() {
+        let mut plan = plan_with(vec![compare_row(
+            "site.php".into(),
+            &entry("site.php", 10, Some(1)),
+            &entry("site.php", 10, Some(1)),
+            Reason::SameSizeTimesNotPreserved,
+            Method::SizeOnly,
+            1,
+        )]);
+
+        assert!(plan.is_empty());
+        assert!(plan.has_skipped());
+
+        assert!(plan.force(0));
+        assert_eq!(plan.rows[0].action, Action::Overwrite);
+        assert!(plan.rows[0].is_forced());
+        assert!(plan.rows[0].included);
+        assert_eq!(plan.totals().overwrites, 1);
+        assert_eq!(plan.totals().bytes_out, 10);
+        assert!(plan.can_apply());
+        assert_eq!(plan.count(Section::Overwrite), 1);
+
+        // The reason is left alone: it is why the row looked identical, which
+        // is the fact being overridden rather than one to rewrite.
+        assert_eq!(plan.rows[0].reason, Reason::SameSizeTimesNotPreserved);
+
+        assert!(plan.force(0));
+        assert_eq!(plan.rows[0].action, Action::Skip);
+        assert!(!plan.rows[0].is_forced());
+        assert!(plan.is_empty());
+    }
+
+    /// `space` keeps its ordinary meaning on every row there is something to
+    /// include or exclude about.
+    #[test]
+    fn a_row_that_genuinely_differs_is_not_something_to_force() {
+        let mut plan = plan_with(vec![
+            compare_row(
+                "changed".into(),
+                &entry("changed", 20, Some(2)),
+                &entry("changed", 10, Some(1)),
+                Reason::SizeDiffers,
+                Method::SizeMtime,
+                1,
+            ),
+            create_row(
+                "new".into(),
+                &entry("new", 10, Some(1)),
+                Method::SizeMtime,
+                1,
+            ),
+            delete_row(
+                "old".into(),
+                &entry("old", 10, Some(1)),
+                Method::SizeMtime,
+                1,
+            ),
+        ]);
+
+        for index in 0..plan.rows.len() {
+            assert!(!plan.force(index), "row {index} is not a forcible one");
+            assert!(!plan.rows[index].is_forced());
+        }
     }
 
     #[test]

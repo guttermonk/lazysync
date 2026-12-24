@@ -303,7 +303,7 @@ impl Action {
             Self::SearchPrev => "Previous match",
 
             Self::Apply => "Apply the plan",
-            Self::ToggleRow => "Include or exclude this row",
+            Self::ToggleRow => "Include or exclude this row; send an identical one anyway",
             Self::InvertRows => "Invert which rows are included",
             Self::AllRows => "Include every row",
             Self::OnlyRow => "Include only this row",

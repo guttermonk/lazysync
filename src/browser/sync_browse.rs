@@ -12,8 +12,15 @@
 //! with it and the two re-couple without the user doing anything. A follower
 //! that held a real path instead would be stranded at the last directory it
 //! happened to find, which is the behaviour this exists to avoid.
+//!
+//! The relative path may also point *above* the anchor, and then the follower
+//! climbs the same number of levels from its own: backing out of a paired
+//! `…/private` and `/private` leaves the panes on `…/sandbox subdomain` and
+//! `/`. Anchors are never moved by navigation, so returning to the paired
+//! root puts the leader on its anchor, empties the relative path, and lands
+//! the follower back on its own -- whatever the two roots are called.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::{Leader, OnMissing};
 
@@ -62,9 +69,10 @@ pub enum Followed {
     Created(PathBuf),
     /// `on_missing = "ask"`: the caller should ask before creating `0`.
     NeedsPermission(PathBuf),
-    /// The leader stepped above its anchor, so there is no relative path to
-    /// follow. The follower holds and **the pairing is kept**, so coming back
-    /// down re-couples the panes.
+    /// The leader went up further than the follower's side can go: there is
+    /// no directory above the follower's filesystem root to move to. The
+    /// follower holds and **the pairing is kept**, so coming back down
+    /// re-couples the panes.
     OutsideRoot,
 }
 
@@ -72,35 +80,38 @@ pub enum Followed {
 ///
 /// `leader` is the pane that just navigated; `follower` is the other one.
 pub fn follow(leader: &mut Pane, follower: &mut Pane, on_missing: OnMissing) -> Followed {
-    // Above the anchor there is no relative path to follow -- it would be
-    // `../..`-shaped, and the two roots are not required to share a name, so
-    // nothing can reconstruct the correspondence by walking back down.
+    // The relative path is allowed to be `../..`-shaped, and that is the
+    // whole of how going *up* out of the paired root works: the follower
+    // climbs the same number of levels from its own anchor. Back out of
+    // `…/sandbox subdomain/private` paired with `/private` and the other pane
+    // goes to `…/sandbox subdomain` and `/` -- which is what anyone watching
+    // two panes move together expects, and what lets you reach the rest of
+    // the project without the pairing being in the way.
     //
-    // **The anchors are therefore left alone.** This used to re-anchor both
-    // panes where they stood, on the reasoning that navigating out implied a
-    // new pairing. It does not, and the cost was severe: one press of the
-    // parent key destroyed the pairing the bookmark had established, and
-    // because the roots usually have *different* names -- `sandbox
-    // subdomain` paired with `www` -- walking back into the directory you
-    // just left pointed the follower at a sibling that does not exist. The
-    // panes looked broken and the only way back was to reopen the bookmark.
+    // This held position instead, and before that it re-anchored both panes
+    // where they stood. **Re-anchoring is the one thing not to do here**: one
+    // press of the parent key destroyed the pairing the bookmark had
+    // established, and because the roots usually have different names --
+    // `sandbox subdomain` paired with `www` -- walking back into the
+    // directory you just left pointed the follower at a sibling that does not
+    // exist.
     //
-    // Holding the pairing instead means stepping out is a temporary
-    // excursion: the follower stays put, and the moment the leader is back
-    // inside its root the normal relative follow resumes and the panes
-    // re-couple on their own. That matches what the ghost mechanism already
-    // does when you descend into a directory the other side lacks, which is
-    // the same problem pointed the other way.
-    //
-    // Deliberately re-pairing is still available, and is now something you
-    // ask for rather than something a stray keystroke does: toggling
-    // synchronized browsing off and on calls `anchor_both` and pairs the two
-    // directories you are actually looking at.
-    let Some(relative) = leader.relative_to_sync_root() else {
+    // Climbing has neither problem, because the relative path is recomputed
+    // from the anchors every time rather than accumulated. Walking back into
+    // the paired root puts the leader *on* its anchor, so the relative path
+    // is empty again and the follower returns to its own anchor whatever the
+    // two are called. Above the roots the correspondence is by name, like
+    // everywhere else, so a directory the other side does not have under that
+    // name ghosts -- and backing out of it re-couples, exactly as it does
+    // below the root.
+    let relative = relative_path(&leader.sync_root, leader.path());
+
+    // Up past the follower's own filesystem root is the one ascent with no
+    // answer. It holds, keeping the pairing, which is what makes coming back
+    // down re-couple.
+    let Some(target) = resolve(&follower.sync_root, &relative) else {
         return Followed::OutsideRoot;
     };
-
-    let target = follower.sync_root.join(&relative);
 
     // Already there: nothing to do, and no spurious reload.
     if follower.path() == target {
@@ -133,6 +144,61 @@ pub fn follow(leader: &mut Pane, follower: &mut Pane, on_missing: OnMissing) -> 
         },
         OnMissing::Ask => Followed::NeedsPermission(target),
     }
+}
+
+/// Where `to` stands relative to `from`, with `..` for each level above it.
+///
+/// `Path::strip_prefix` answers only the descending half of this, and the
+/// ascending half is what makes a pane above its anchor followable at all.
+/// Lexical, like everything else about these paths: one side of the pair is
+/// usually a remote with no `canonicalize` to call, and a local pane that
+/// walked into a symlinked directory expects `..` to go back where it came
+/// from rather than to the link target's parent.
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let mut from = from.components().peekable();
+    let mut to = to.components().peekable();
+
+    while let (Some(here), Some(there)) = (from.peek(), to.peek()) {
+        if here != there {
+            break;
+        }
+        from.next();
+        to.next();
+    }
+
+    let mut out = PathBuf::new();
+    for _ in from {
+        out.push("..");
+    }
+    for component in to {
+        out.push(component.as_os_str());
+    }
+    out
+}
+
+/// Apply a relative path to a root, resolving `..` without touching the disk.
+///
+/// `None` when it climbs past the root itself -- `/private` asked to go up
+/// two levels. There is no directory there to put the follower in, and
+/// clamping at `/` would be worse than holding: the two panes would be at
+/// depths that no longer correspond, so coming back down would land the
+/// follower somewhere it was never asked to be.
+fn resolve(root: &Path, relative: &Path) -> Option<PathBuf> {
+    let mut out = root.to_path_buf();
+
+    for component in relative.components() {
+        match component {
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+
+    Some(out)
 }
 
 /// Put the follower's cursor and viewport where the leader's are.
@@ -439,24 +505,56 @@ mod tests {
         assert!(!left.path().join("docs").exists());
     }
 
-    /// Stepping above the anchor must not destroy the pairing.
+    /// Stepping above the anchor takes the follower up with it, and must not
+    /// destroy the pairing.
+    ///
+    /// The reported case: a local pane paired with a remote's `/private`,
+    /// backed out one level, and a remote pane left sitting inside `private/`
+    /// while the local one was two directories away. Going up is the one
+    /// relative move both sides can always make.
     #[test]
-    fn leaving_the_anchor_keeps_both_anchors() {
+    fn leaving_the_anchor_takes_the_follower_up_too() {
         let (_dir, mut panes) = trees();
         anchor_both(&mut panes);
 
         let [left, right] = &mut panes;
         let left_anchor = left.sync_root.clone();
         let right_anchor = right.sync_root.clone();
+        let right_parent = right.path().parent().unwrap().to_path_buf();
+
+        left.parent().unwrap();
+        let result = follow(left, right, OnMissing::Ghost);
+
+        assert_eq!(result, Followed::Moved(right_parent.clone()));
+        assert_eq!(right.path(), right_parent);
+        assert_eq!(left.sync_root, left_anchor, "the pairing must survive");
+        assert_eq!(right.sync_root, right_anchor);
+    }
+
+    /// Up past the follower's own root is the one ascent with no answer.
+    #[test]
+    fn climbing_past_the_followers_root_holds_rather_than_clamping() {
+        let (_dir, mut panes) = trees();
+        anchor_both(&mut panes);
+
+        let [left, right] = &mut panes;
+
+        // Stand the follower at the top of its side, with the leader's anchor
+        // still deep enough to climb out of.
+        right.sync_root = PathBuf::from("/");
+        right.navigate_to(PathBuf::from("/"));
         let right_was = right.path().to_path_buf();
 
         left.parent().unwrap();
         let result = follow(left, right, OnMissing::Ghost);
 
         assert_eq!(result, Followed::OutsideRoot);
-        assert_eq!(left.sync_root, left_anchor, "the pairing must survive");
-        assert_eq!(right.sync_root, right_anchor);
         assert_eq!(right.path(), right_was, "the follower holds its place");
+        assert_eq!(
+            right.sync_root,
+            PathBuf::from("/"),
+            "and keeps its pairing, so coming back down re-couples"
+        );
     }
 
     /// The reported bug, as a regression test.
@@ -479,9 +577,12 @@ mod tests {
             .to_string_lossy()
             .into_owned();
 
-        // Out of the paired root...
+        // Out of the paired root, which takes the follower up too...
         left.parent().unwrap();
-        assert_eq!(follow(left, right, OnMissing::Ghost), Followed::OutsideRoot);
+        assert!(matches!(
+            follow(left, right, OnMissing::Ghost),
+            Followed::Moved(_)
+        ));
 
         // ...and back into it.
         enter(left, &root_name);

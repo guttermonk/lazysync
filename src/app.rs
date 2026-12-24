@@ -1898,7 +1898,36 @@ impl App {
         safety::check(&mut plan, &self.config.safety);
 
         if plan.is_empty() && plan.unreadable.is_empty() {
-            self.status = nothing_to_do(mode, &scoped_names, plan.method, &self.config);
+            let answer = nothing_to_do(mode, &scoped_names, plan.method, &self.config);
+
+            // Marking a file and being told there is nothing to do is the one
+            // case where the skipped list is the whole point of the window.
+            // You marked that file because you had a reason to think it
+            // changed, and the comparison -- which over FTP is a byte count
+            // and nothing else -- disagreed. A status line saying so leaves
+            // no way to act on it; the window puts the row in front of you
+            // with both sides' numbers on it and `space` to send it anyway.
+            //
+            // Only for a scoped plan. A whole directory that matches really
+            // is nothing to do, and opening a window on two hundred `=` rows
+            // every time a tree is already in sync would make the answer to
+            // "is there anything to do" a screen to dismiss.
+            if scoped_names.is_empty() || !plan.has_skipped() {
+                self.status = answer;
+                self.status_kind = StatusKind::Answer;
+                return;
+            }
+
+            // Unfolded regardless of `confirm.fold_skipped`: that setting is
+            // about keeping a long identical list out of the way of the
+            // actionable part of a plan, and here it is the only part there
+            // is.
+            self.plan_mode = mode;
+            self.folded = Vec::new();
+            self.plan = Some(plan);
+            self.plan_cursor = self.first_skipped_line();
+            self.screen = Screen::Confirm;
+            self.status = format!("{answer}; {} sends it anyway", self.force_key());
             self.status_kind = StatusKind::Answer;
             return;
         }
@@ -1913,6 +1942,34 @@ impl App {
         self.plan = Some(plan);
         self.screen = Screen::Confirm;
         self.status.clear();
+    }
+
+    /// The window line of the first row judged identical, for the cursor.
+    ///
+    /// Zero -- the top -- if there is none, which cannot happen on the path
+    /// that calls this but is the right answer anyway.
+    fn first_skipped_line(&self) -> usize {
+        let Some(plan) = &self.plan else {
+            return 0;
+        };
+
+        let entries = confirm::entries(plan, &self.folded);
+        entries
+            .iter()
+            .position(|entry| {
+                matches!(entry, confirm::Entry::Row { row, .. } if row.action == PlanAction::Skip)
+            })
+            .unwrap_or(0)
+    }
+
+    /// What to call the key that forces a transfer, in a sentence.
+    ///
+    /// From the keymap rather than written out, for the same reason the
+    /// window's hints are: telling somebody who has rebound `ToggleRow` to
+    /// press `space` is telling them to press a key that does something else.
+    fn force_key(&self) -> String {
+        hint::key_for(self.keymaps.get(Mode::Confirm), Action::ToggleRow)
+            .unwrap_or_else(|| "space".to_string())
     }
 
     /// Plan a two-way sync.
@@ -2285,7 +2342,39 @@ impl App {
 
             Action::ToggleRow => {
                 if let Some(index) = confirm::row_at(&entries, self.plan_cursor) {
-                    plan.toggle(index);
+                    // On a row the comparison called identical there is
+                    // nothing to include or exclude -- it does nothing either
+                    // way -- so `space` there means "send it anyway", and on
+                    // a row already forced it means "never mind". Everywhere
+                    // else it keeps its ordinary meaning; `Plan::force` says
+                    // so by returning false.
+                    if plan.force(index) {
+                        let row = &plan.rows[index];
+                        let (forced, name, section) =
+                            (row.is_forced(), row.path.clone(), row.action.section());
+
+                        // The row has just moved from one section to another,
+                        // so the cursor follows it rather than staying on a
+                        // line that is now a different file -- and the
+                        // section it landed in is unfolded, since a row that
+                        // vanishes on the keystroke meant to act on it reads
+                        // as the keystroke having gone wrong.
+                        self.folded.retain(|s| *s != section);
+                        let moved = confirm::entries(plan, &self.folded);
+                        if let Some(line) = confirm::line_of_row(&moved, index) {
+                            self.plan_cursor = line;
+                        }
+
+                        let name = name.display();
+                        self.status = if forced {
+                            format!("{name} will be sent anyway -- nothing says it changed")
+                        } else {
+                            format!("{name} back to skipped")
+                        };
+                        self.status_kind = StatusKind::Answer;
+                    } else {
+                        plan.toggle(index);
+                    }
                     // Re-check: excluding deletions can bring a refused plan
                     // back under the limit, and a refusal that will not clear
                     // is a dead end.
@@ -2617,12 +2706,29 @@ impl App {
 
         self.begin_sync(profile_mode);
 
-        let Some(plan) = &self.plan else {
-            // Nothing to do after all: the change was to something excluded,
-            // or it was already in agreement.
+        // Nothing to do after all: the change was to something excluded, or
+        // it was already in agreement.
+        //
+        // The second half of that test is why the window is dismissed rather
+        // than merely not acted on. A scoped plan with nothing in it but
+        // identical rows *opens* the window, so a row the comparison was too
+        // weak to call changed can be forced across -- right when somebody
+        // marked a file and pressed a key, and wrong here, where nobody
+        // pressed anything and marks left over in a pane are enough to scope
+        // the plan. A window appearing over the browser on its own, let alone
+        // an empty plan being auto-applied, is not what watch mode is for.
+        let nothing = match &self.plan {
+            None => true,
+            Some(plan) => plan.is_empty(),
+        };
+        if nothing {
+            self.plan = None;
+            self.screen = Screen::Browser;
             self.status = format!("{count} change(s) seen, nothing to sync");
             return;
-        };
+        }
+
+        let Some(plan) = &self.plan else { return };
 
         if plan.refusal.is_some() {
             // The safety rails apply in watch mode exactly as they do by
@@ -4047,8 +4153,16 @@ impl App {
             // broken. The second half is the part that matters: it tells you
             // the pairing is still there and you do not have to reopen the
             // connection to get it back.
+            //
+            // The follower climbs with the leader now, so this is no longer
+            // "you left the paired root" -- it is the one ascent with nowhere
+            // to go, the follower already standing at the top of its own
+            // side.
             Followed::OutsideRoot => {
-                self.status = "above the paired root -- go back in to re-couple".into();
+                self.status = format!(
+                    "the {} pane is at its root -- go back down to re-couple",
+                    side_label(follower)
+                );
             }
             // No path in these two: the status bar already shows the shared
             // relative path, and an absolute temp path would push everything

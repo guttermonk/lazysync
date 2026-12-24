@@ -608,6 +608,112 @@ fn syncing_identical_trees_says_so_rather_than_opening_an_empty_window() {
     assert!(h.app.status.contains("already match"), "{}", h.app.status);
 }
 
+/// Marking a file and being told "nothing to do" used to be a dead end.
+///
+/// The case it comes from is FTP, where the comparison degrades to size alone
+/// -- the protocol cannot set a timestamp, so comparing times would call every
+/// uploaded file changed on the next run -- and an edit that leaves the byte
+/// count the same is invisible. The user can see the file changed; the only
+/// ways across were deleting the remote copy or padding the local one.
+///
+/// Scoped, so the window is opened for a file somebody pointed at. Two
+/// identical trees still answer in the status line.
+#[test]
+fn a_marked_file_judged_identical_opens_the_window_so_it_can_be_forced() {
+    let mut h = Harness::new(Config::default());
+    // Same size, same mtime, different bytes: what a weak comparison cannot
+    // tell apart.
+    write(&h.left().join("site.php"), "AAAA", 1_000_000);
+    write(&h.right().join("site.php"), "BBBB", 1_000_000);
+    h.refresh();
+
+    // Mark it in the source pane, which is what scopes the plan.
+    h.space();
+    h.press("sp");
+
+    assert_eq!(h.app.screen, Screen::Confirm, "{}", h.app.status);
+    let plan = h.app.plan.as_ref().expect("a plan");
+    assert_eq!(plan.count(Section::Skipped), 1);
+    assert!(
+        h.app.status.contains("already in sync") && h.app.status.contains("anyway"),
+        "the window has to say why it opened and what to press: {}",
+        h.app.status
+    );
+
+    // The cursor lands on the row, not on a heading: it is the one thing
+    // there is to act on.
+    assert_eq!(
+        lazysync::ui::confirm::row_at(
+            &lazysync::ui::confirm::entries(plan, &h.app.folded),
+            h.app.plan_cursor
+        ),
+        Some(0)
+    );
+    assert!(
+        !h.app.folded.contains(&Section::Skipped),
+        "the only section with rows in it must not start folded"
+    );
+
+    // Space sends it anyway.
+    h.space();
+    let plan = h.app.plan.as_ref().unwrap();
+    assert_eq!(plan.rows[0].action, Action::Overwrite);
+    assert!(plan.rows[0].is_forced());
+    assert!(plan.can_apply());
+
+    // And the cursor followed the row into its new section.
+    assert_eq!(
+        lazysync::ui::confirm::row_at(
+            &lazysync::ui::confirm::entries(plan, &h.app.folded),
+            h.app.plan_cursor
+        ),
+        Some(0)
+    );
+
+    h.apply();
+    assert_eq!(
+        fs::read_to_string(h.right().join("site.php")).unwrap(),
+        "AAAA"
+    );
+}
+
+/// Forcing is a toggle: the second press puts the row back where it was.
+#[test]
+fn a_forced_row_can_be_put_back() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("site.php"), "AAAA", 1_000_000);
+    write(&h.right().join("site.php"), "BBBB", 1_000_000);
+    h.refresh();
+
+    h.space();
+    h.press("sp");
+    h.space();
+    h.space();
+
+    let plan = h.app.plan.as_ref().unwrap();
+    assert_eq!(plan.rows[0].action, Action::Skip);
+    assert!(
+        !plan.can_apply(),
+        "a plan back to nothing but skips has nothing to apply"
+    );
+}
+
+/// An unmarked tree that matches still answers in the status line. Opening a
+/// window on two hundred `=` rows every time a tree is in sync would make the
+/// answer to "is there anything to do" a screen to dismiss.
+#[test]
+fn identical_trees_with_nothing_marked_still_answer_in_the_status_line() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("site.php"), "AAAA", 1_000_000);
+    write(&h.right().join("site.php"), "BBBB", 1_000_000);
+    h.refresh();
+
+    h.press("sp");
+
+    assert_eq!(h.app.screen, Screen::Browser);
+    assert!(h.app.plan.is_none());
+}
+
 /// A plan is a snapshot. Applying it against a tree that moved must skip the
 /// affected row rather than overwrite something never reviewed.
 #[test]
@@ -1495,6 +1601,46 @@ fn watch_auto_applies_without_confirmation() {
         fs::read_to_string(h.right().join("new.txt")).unwrap(),
         "fresh",
         "auto mode syncs without a confirmation step"
+    );
+}
+
+/// Watch mode never opens the force window on its own.
+///
+/// A scoped plan with nothing in it but identical rows opens the confirmation
+/// window, so a row the comparison was too weak to call changed can be sent
+/// anyway. That is right when somebody marked a file and pressed a key.
+/// Nobody pressed anything here -- a mark left over in the pane is enough to
+/// scope the plan -- and in `auto` the window would be an empty plan applying
+/// itself.
+#[test]
+fn watch_never_opens_the_force_window_on_its_own() {
+    let mut h = Harness::new(watch_config("auto"));
+    h.app.active_profile = Some("live".into());
+    write(&h.left().join("site.php"), "AAAA", 1_000_000);
+    write(&h.right().join("site.php"), "BBBB", 1_000_000);
+    h.refresh();
+
+    h.space();
+    h.press("sw");
+
+    // A change the comparison cannot see: same size, same time.
+    write(&h.left().join("site.php"), "CCCC", 1_000_000);
+
+    for _ in 0..300 {
+        h.app.step_watch();
+        if h.app.status.contains("nothing to sync") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert_eq!(h.app.screen, Screen::Browser, "{}", h.app.status);
+    assert!(h.app.plan.is_none(), "{}", h.app.status);
+    assert!(h.app.transfer.is_none());
+    assert_eq!(
+        fs::read_to_string(h.right().join("site.php")).unwrap(),
+        "BBBB",
+        "nothing was reviewed, so nothing may have moved"
     );
 }
 

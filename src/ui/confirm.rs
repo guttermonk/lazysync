@@ -130,6 +130,21 @@ pub fn row_at(entries: &[Entry<'_>], cursor: usize) -> Option<usize> {
     }
 }
 
+/// Where a given plan row sits in the display list.
+///
+/// The inverse of [`row_at`], and the reason it exists is forcing: a row
+/// promoted out of the skipped list changes section, so the line it was on
+/// now belongs to a different file. The cursor is moved to follow it rather
+/// than left pointing at whatever took its place.
+///
+/// `None` when the row is not displayed at all -- a folded section, or a
+/// directory creation, neither of which gets a line.
+pub fn line_of_row(entries: &[Entry<'_>], row: usize) -> Option<usize> {
+    entries
+        .iter()
+        .position(|entry| matches!(entry, Entry::Row { index, .. } if *index == row))
+}
+
 /// The section the cursor is in, for folding.
 pub fn section_at(entries: &[Entry<'_>], cursor: usize) -> Option<Section> {
     match entries.get(cursor) {
@@ -552,6 +567,18 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
                 .fg(palette.danger)
                 .add_modifier(Modifier::BOLD),
         ));
+    } else if row.is_forced() {
+        // A forced row would otherwise show the *reason it was skipped* in
+        // the change column -- "same size, times not kept" against a file
+        // about to be overwritten, which reads as a contradiction rather than
+        // as the explanation it is. The word that resolves it goes here; the
+        // reason itself is still under the cursor in the footer.
+        detail.push(Span::styled(
+            fit("forced", budget),
+            Style::default()
+                .fg(palette.warn)
+                .add_modifier(Modifier::BOLD),
+        ));
     } else {
         let delta = row.size_delta();
         if delta != 0 && matches!(row.action, Action::Create | Action::Overwrite) {
@@ -739,14 +766,32 @@ fn draw_footer(
     // for the unusual rows is one you do not learn to look at, and the whole
     // complaint this answers was not knowing what the columns were saying.
     if let Some(row) = selected {
-        let mut detail = vec![Span::styled(
-            format!(" {}", row.reason.describe()),
+        let mut detail = Vec::new();
+
+        // A forced row says so before it says anything else. What follows is
+        // the reason it was going to be skipped, which is the fact the user
+        // overrode and the one worth keeping in front of them.
+        if row.is_forced() {
+            detail.push(Span::styled(
+                " forced",
+                Style::default()
+                    .fg(palette.warn)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+
+        detail.push(Span::styled(
+            format!(
+                "{}{}",
+                if row.is_forced() { " \u{2014} " } else { " " },
+                row.reason.describe()
+            ),
             Style::default().fg(if row.clobbers_newer() {
                 palette.danger
             } else {
                 palette.dim
             }),
-        )];
+        ));
 
         if let Some(caveat) = row.caveat {
             detail.push(Span::styled(
@@ -768,13 +813,25 @@ fn draw_footer(
     // that the way out of a window about to overwrite their files was a key
     // that does not take it.
     let keymap = app.keymaps.get(Mode::Confirm);
+
+    // What `space` does depends on the row it is pressed on, so the hint
+    // follows the cursor. On an identical row there is nothing to include or
+    // exclude -- the row does nothing either way -- and a footer offering
+    // "include/exclude" there is advertising a key press with no effect,
+    // which is exactly how the skipped list came to look like a dead end.
+    let toggle = match selected {
+        Some(row) if row.action == Action::Skip => "send anyway",
+        Some(row) if row.is_forced() => "back to skipped",
+        _ => "include/exclude",
+    };
+
     let keys = if totals.conflicts > 0 {
         hint::line(
             keymap,
             &[
                 (KeyAction::Apply, "apply"),
                 (KeyAction::Cancel, "cancel"),
-                (KeyAction::ToggleRow, "include/exclude"),
+                (KeyAction::ToggleRow, toggle),
                 (KeyAction::ResolveKeepLocal, "keep local"),
                 (KeyAction::ResolveKeepRemote, "keep remote"),
                 (KeyAction::ResolveKeepBoth, "keep both"),
@@ -788,7 +845,7 @@ fn draw_footer(
             &[
                 (KeyAction::Apply, "apply"),
                 (KeyAction::Cancel, "cancel"),
-                (KeyAction::ToggleRow, "include/exclude"),
+                (KeyAction::ToggleRow, toggle),
                 (KeyAction::AllRows, "all"),
                 (KeyAction::InvertRows, "invert"),
                 (KeyAction::OnlyRow, "only"),
@@ -1023,6 +1080,39 @@ mod tests {
         for line in render(&plan, 4, 110, 18) {
             println!("|{line}");
         }
+    }
+
+    /// A forced row says so, in the column and under the cursor.
+    ///
+    /// Without the word it reads as a contradiction: a file sitting under
+    /// "Overwrite" with `same size and time` beside it looks like the window
+    /// disagreeing with itself rather than reporting an override.
+    #[test]
+    fn a_forced_row_is_labelled_as_one() {
+        let mut plan = sample();
+        let index = plan
+            .rows
+            .iter()
+            .position(|row| row.action == Action::Skip)
+            .expect("the sample has an identical file");
+        assert!(plan.force(index));
+
+        let line = line_of_row(&entries(&plan, &[]), index).expect("the row is displayed");
+        let drawn = render(&plan, line, 110, 18);
+
+        let row = drawn
+            .iter()
+            .find(|drawn| drawn.contains("same.txt"))
+            .expect("the forced row is on screen");
+        assert!(row.contains("forced"), "{row:?}");
+
+        // And the footer still carries the reason it was going to be skipped,
+        // which is the fact being overridden.
+        let footer = drawn.join("\n");
+        assert!(
+            footer.contains("forced \u{2014} same size and time"),
+            "{footer}"
+        );
     }
 
     /// The columns say what they hold.

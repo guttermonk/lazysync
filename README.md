@@ -267,6 +267,16 @@ rather than source and destination: a bisync carries rows going both ways, so
 naming them by role would have the same column mean different things on
 different lines.
 
+**A file judged identical can be sent anyway.** Put the cursor on a row in
+*Skipped, identical* and press `space`: it moves to *Overwrite*, marked
+`forced`, with the reason it was skipped still under the cursor. Another
+`space` puts it back. This is for the case where the comparison is weaker than
+the question — over FTP it degrades to size alone, because the protocol cannot
+set a timestamp, so an edit that leaves the byte count unchanged is invisible
+to it. And if you mark a file, press `sp` and there is nothing to do, the
+window opens on that row rather than answering in the status line: you marked
+it for a reason, and "already in sync" with no way to disagree is a dead end.
+
 **What a backend cannot carry over is said once, above the rows.** FTP cannot
 set a timestamp and S3 has no mode bits — properties of the destination, not
 of any one file, so repeating them per row spent the width on the same
@@ -411,6 +421,15 @@ its own last entry. This used to be by row number throughout, which looked
 right only while the listings were identical: one extra entry near the top of
 one side and every row below it was highlighted against something unrelated,
 under a title saying both panes were on the same path.
+
+**Going up works too, including out of the paired root.** Back out of a local
+`…/private` paired with a server's `/private` and the other pane goes to `/`,
+rather than sitting inside `private/` while you are two directories away. The
+pairing is never moved by navigation, so walking back into the root puts each
+pane on its own anchor again whatever the two are called. Above the roots the
+correspondence is by name like everywhere else, so a directory only one side
+has ghosts — and backing out of it re-couples. The only ascent with no answer
+is one past the follower's own root; it holds there and says so.
 
 For a whole listing lined up rather than a cursor, that is union view (`u`),
 which merges both sides with `L`/`R`/`LR` markers and can show that a name
