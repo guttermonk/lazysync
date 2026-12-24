@@ -199,6 +199,14 @@ fn walk(
         return Flow::Continue;
     }
 
+    // Asked before the listings rather than after them. A directory on a
+    // remote costs two round trips, and reporting it afterwards means a stop
+    // pressed during those is noticed only once they are over -- which is
+    // precisely when it stops being wanted.
+    if progress.keep_going() == Flow::Cancel {
+        return Flow::Cancel;
+    }
+
     let source_dir = source_root.join(relative);
     let dest_dir = dest_root.join(relative);
 

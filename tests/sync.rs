@@ -814,6 +814,91 @@ fn a_walk_can_be_stopped_while_it_is_inside_a_listing() {
     assert!(h.app.status.contains("cancelled"), "{}", h.app.status);
 }
 
+/// The stop key has to produce a visible change on the press, not on the
+/// outcome.
+///
+/// Reported as "ctrl+c is unresponsive" against a walk five minutes in. The
+/// press *was* received -- it set the flag -- but the walk was inside a
+/// listing and could not act on it, and the acknowledgement went to
+/// `app.status`, which is the field the planning line displaces for as long
+/// as a walk is out. So nothing on screen changed at all.
+#[test]
+fn pressing_stop_says_so_even_when_the_walk_cannot_stop_yet() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    h.refresh();
+
+    let (open, _) = with_held_session(&mut h);
+
+    h.press("sp");
+    let before = h.app.planning_status().expect("a line while it runs");
+    assert!(before.contains("to stop"), "{before}");
+
+    h.app.stop_planning();
+
+    let after = h.app.planning_status().expect("still running");
+    assert!(
+        after.contains("stopping"),
+        "the press has to be visible on the line that displaced the status: {after}"
+    );
+    assert!(
+        after.contains("waiting for the server"),
+        "and honest about why nothing has happened yet: {after}"
+    );
+    assert!(
+        after.contains("again"),
+        "and say what the next press does: {after}"
+    );
+
+    open.store(true, Ordering::Relaxed);
+    pump(&mut h);
+    assert!(h.app.status.contains("cancelled"), "{}", h.app.status);
+}
+
+/// And a second press gives up on the walk rather than on the application.
+///
+/// A listing already in flight cannot be interrupted -- the thread is inside
+/// a blocking read, and only the server or the socket timeout ends that. The
+/// honest escape is to stop waiting: the walk is let go, and the panes get
+/// backends they can use.
+#[test]
+fn a_second_stop_abandons_the_walk_and_leaves_usable_panes() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    h.refresh();
+
+    let (open, _) = with_held_session(&mut h);
+
+    h.press("sp");
+    h.app.stop_planning();
+    h.app.stop_planning();
+
+    assert!(
+        !h.app.planning_in_flight(),
+        "nothing is being waited for any more"
+    );
+    assert_eq!(h.app.screen, Screen::Browser);
+    assert!(h.app.plan.is_none());
+
+    // The local pane is usable again without waiting for anything. The remote
+    // one has no bookmark to reopen in this harness, so it says so rather
+    // than refusing every key with a message about a walk nobody is waiting
+    // for -- which is what a left-behind stand-in would do.
+    let left = h.left();
+    assert!(h.app.panes[0].vfs.list(&left).is_ok());
+    assert!(
+        h.app.panes[1].error().is_some(),
+        "a pane whose backend could not be replaced has to say so"
+    );
+
+    // Releasing the orphaned walk afterwards must not disturb any of it: its
+    // answer goes to a receiver nobody holds.
+    open.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(h.app.collect_plan(), "there is nothing left to collect");
+    assert!(h.app.plan.is_none());
+}
+
 /// Nothing else touches the panes while their backends are elsewhere.
 #[test]
 fn a_reload_is_not_started_while_a_walk_has_the_backends() {

@@ -169,10 +169,17 @@ Every other sync key works against whatever two directories are open.
 Planning walks both trees, which over a network takes as long as the network
 does. **It runs on a worker thread**, so the browser underneath keeps drawing
 and `q` keeps working however slow or silent the server is; the status line
-counts directories as they land and names the key that stops it. That key
-works *during* a listing rather than only between them, which is the
-difference between a long wait and a hang. A stopped scan opens no window,
-because half a tree is not a plan you could review.
+counts directories as they land and names the key that stops it. A stopped
+scan opens no window, because half a tree is not a plan you could review.
+
+**Stopping is two presses, and the line says which one you are on.** The
+first stops the walk beginning any further directory — instant between
+listings. It cannot interrupt a listing already in flight: that is a blocking
+read on a socket, and only the server answering or the stall timeout ends it,
+so the line changes to `stopping … waiting for the server` rather than
+claiming to have stopped. The second press gives up on the walk altogether:
+it is let go, its sessions close when it finally returns, and the panes get
+fresh ones. That costs a reconnect, which is why it is the second press.
 
 Against two local directories the walk is inline — `read_dir` cannot block on
 a network, and a thread to save nothing is a worse trade than the frame of

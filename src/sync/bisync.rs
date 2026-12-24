@@ -430,6 +430,12 @@ fn walk(
         return Flow::Continue;
     }
 
+    // Before the listings, so a stop is noticed without waiting out two round
+    // trips first. See `diff::walk`.
+    if progress.keep_going() == Flow::Cancel {
+        return Flow::Cancel;
+    }
+
     // Either side being unreadable stops this subtree. Unlike a one-way sync,
     // there is no "safe direction" to continue in: every row here could be a
     // deletion on the side we *can* read, justified by an absence we never

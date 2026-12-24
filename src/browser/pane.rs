@@ -420,6 +420,19 @@ impl Pane {
         }
     }
 
+    /// Say that this pane cannot be used, and why.
+    ///
+    /// For the cases where the backend is gone and there is nothing to put
+    /// back: a worker that died, or a walk abandoned with a reconnect that
+    /// did not succeed. A pane left holding a [`Parked`] instead would answer
+    /// every key with "the connection is away", for ever, about a connection
+    /// nobody is waiting for any more.
+    pub fn fail(&mut self, why: String) {
+        self.all.clear();
+        self.state = PaneState::Failed(why);
+        self.rebuild_view();
+    }
+
     /// Put a finished listing on screen, however it turned out.
     fn take_listing(&mut self, found: Result<Vec<Entry>, VfsError>) {
         match found {

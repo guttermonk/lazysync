@@ -2027,13 +2027,81 @@ impl App {
         self.planning.is_some()
     }
 
-    /// Ask the walk to stop. It notices at its next step.
+    /// Ask the walk to stop; a second time, stop waiting for it.
+    ///
+    /// **The first press cannot interrupt a listing already in flight.**
+    /// Nothing can: the thread is inside a blocking read on a socket, and the
+    /// only thing that ends that is the server answering or the stall timeout
+    /// expiring -- up to two minutes on a control connection. What the flag
+    /// does is guarantee no further directory is begun. Between listings that
+    /// is instant; inside one it is not, and a status line that said
+    /// "cancelled" at that point would be claiming something untrue.
+    ///
+    /// **So a second press abandons the walk** rather than waiting for a
+    /// server that may never answer. The thread cannot be killed -- Rust has
+    /// no such thing, and killing a thread mid-socket would be worse than the
+    /// wait -- so it is let go instead: the receiver is dropped, its eventual
+    /// send fails, and the backends it was holding are dropped with it, which
+    /// closes the sessions. The panes get fresh ones.
+    ///
+    /// That costs a reconnect, which is why it is the second press and not
+    /// the first.
     pub fn stop_planning(&mut self) {
-        if let Some(planning) = &self.planning {
-            planning.counts.stop();
-            self.status = format!("stopping the {}...", planning.label);
-            self.status_kind = StatusKind::Answer;
+        let Some(planning) = &self.planning else {
+            return;
+        };
+
+        if planning.counts.stopping() {
+            self.abandon_planning();
+            return;
         }
+
+        planning.counts.stop();
+    }
+
+    /// Stop waiting for a walk that will not come back.
+    fn abandon_planning(&mut self) {
+        let Some(planning) = self.planning.take() else {
+            return;
+        };
+
+        tracing::info!(
+            "abandoned the {} after {:?}",
+            planning.label,
+            planning.since.elapsed()
+        );
+
+        // Each pane is holding a `Parked` that refuses everything, and the
+        // real backend is on a thread nobody is listening to any more. A
+        // local one costs nothing to rebuild; a session has to be reopened,
+        // which is the price of not waiting.
+        let mut reopened = Vec::new();
+        for index in 0..self.panes.len() {
+            if !self.panes[index].vfs.has_session() {
+                self.panes[index].replace_vfs(Box::new(LocalFs::new()));
+                self.panes[index].request_reload();
+                continue;
+            }
+
+            match self.reconnect(index) {
+                Ok(name) => reopened.push(format!("reopened {name}")),
+                Err(e) => {
+                    // Nothing to put back. Said on the pane rather than left
+                    // as a stand-in that refuses every key with a message
+                    // about a connection nobody is waiting for.
+                    tracing::warn!("could not reopen pane {index}: {e}");
+                    self.panes[index].fail(format!("{e}; reopen the connection to use this pane"));
+                    reopened.push(e);
+                }
+            }
+        }
+
+        self.status = if reopened.is_empty() {
+            "stopped waiting for the plan".into()
+        } else {
+            format!("stopped waiting for the plan -- {}", reopened.join(", "))
+        };
+        self.status_kind = StatusKind::Problem;
     }
 
     /// What to say while a walk is out.
@@ -2041,14 +2109,29 @@ impl App {
     /// The counts are the part that has to be true: a spinner on its own says
     /// only that something is happening, and the question being asked of this
     /// line is whether anything still is.
+    ///
+    /// **It has to carry the stop key's acknowledgement too**, because this
+    /// line displaces `status` for as long as the walk runs -- so a press
+    /// that answered there would answer nowhere anyone could see. A stop key
+    /// that produces no visible change is one you press again, harder, and
+    /// then report as unresponsive.
     pub fn planning_status(&self) -> Option<String> {
         let planning = self.planning.as_ref()?;
 
         let directories = planning.counts.directories();
         let entries = planning.counts.entries();
         let waited = planning.since.elapsed().as_secs();
+        let key = self.keys_for(&[Action::Cancel]);
 
-        let mut line = format!("{}...", planning.label);
+        let mut line = if planning.counts.stopping() {
+            // Named as waiting rather than as stopping, because that is what
+            // it is doing: the walk starts no new listing, and the one it is
+            // inside ends when the server answers or the socket gives up.
+            format!("stopping the {} -- waiting for the server", planning.label)
+        } else {
+            format!("{}...", planning.label)
+        };
+
         match (directories, entries) {
             (_, 0) => {}
             (0 | 1, entries) => line.push_str(&format!("  {entries} entries")),
@@ -2057,7 +2140,20 @@ impl App {
         if waited > 0 {
             line.push_str(&format!("  {waited}s"));
         }
-        if let Some(stop) = self.keys_for(&[Action::Cancel]) {
+
+        // What to press *next* -- which is a different key once the first
+        // press has been made, and the one worth naming when the wait is the
+        // complaint.
+        if planning.counts.stopping() {
+            match (&key, self.keys_for(&[Action::Quit])) {
+                (Some(stop), Some(quit)) => {
+                    line.push_str(&format!("  ({stop} again to give up on it, {quit} quits)"));
+                }
+                (Some(stop), None) => line.push_str(&format!("  ({stop} again to give up on it)")),
+                (None, Some(quit)) => line.push_str(&format!("  ({quit} quits)")),
+                (None, None) => {}
+            }
+        } else if let Some(stop) = key {
             line.push_str(&format!("  ({stop} to stop)"));
         }
 

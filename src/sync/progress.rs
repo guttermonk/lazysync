@@ -58,6 +58,22 @@ pub trait Progress {
         Flow::Continue
     }
 
+    /// Asked before each listing, rather than after one.
+    ///
+    /// [`Self::step`] reports work that has *happened*, so it is the wrong
+    /// place to notice a stop: by the time a directory can be reported, its
+    /// listings have already been waited for. On a remote that wait is the
+    /// whole cost of the directory -- seconds of it -- and a stop key that
+    /// takes effect only once the thing you are trying to interrupt has
+    /// finished is not one anybody believes works.
+    ///
+    /// It cannot interrupt a listing already in flight; nothing short of the
+    /// socket's own timeout can. What it does is make sure no *further*
+    /// listing is begun once the answer is no.
+    fn keep_going(&mut self) -> Flow {
+        Flow::Continue
+    }
+
     /// Called once when the walk ends, cancelled or not.
     fn finish(&mut self) {}
 }
@@ -98,6 +114,13 @@ impl Counts {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    /// Whether a stop has been asked for. What the status line reads to say
+    /// that the key was received, which matters most in the case where the
+    /// walk cannot act on it yet.
+    pub fn stopping(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// The sink a threaded walk reports through.
@@ -118,6 +141,14 @@ impl Shared {
 }
 
 impl Progress for Shared {
+    fn keep_going(&mut self) -> Flow {
+        if self.counts.stopping() {
+            Flow::Cancel
+        } else {
+            Flow::Continue
+        }
+    }
+
     fn step(&mut self, step: Step<'_>) -> Flow {
         match step {
             Step::Directory(_) => self.counts.directories.fetch_add(1, Ordering::Relaxed),
