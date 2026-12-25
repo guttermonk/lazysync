@@ -384,6 +384,22 @@ pub struct App {
     bisync_snapshot: Option<(PathBuf, String)>,
     /// The tree being watched, if watch mode is on.
     pub watcher: Option<watch::Watcher>,
+
+    /// A watch on each local pane's current directory, so the rows on screen
+    /// keep describing the files that are there.
+    ///
+    /// A listing is read once, when the pane arrives. Everything that changes
+    /// a file *through* lazysync re-reads it afterwards -- an edit, a rename,
+    /// a transfer -- but a file written by something else does not, and the
+    /// row then keeps a size and a time that stopped being true. Reported
+    /// against exactly that: a file saved in an editor in another window,
+    /// still showing its old size minutes later.
+    ///
+    /// Local panes only. The question "has this changed" is free over inotify
+    /// and is a round trip over a network, so the remote side keeps its
+    /// listing until something re-reads it -- a sync, a navigation, or the
+    /// refresh key.
+    local_watch: [Option<watch::Watcher>; 2],
     /// Which engine the run in flight is using, for the audit log.
     transfer_engine: &'static str,
     /// The audit log, read when the viewer opens rather than kept live: a
@@ -571,6 +587,7 @@ impl App {
             plan_mode: SyncMode::Push,
             bisync_snapshot: None,
             watcher: None,
+            local_watch: [None, None],
             transfer_engine: "native",
             audit_entries: Vec::new(),
             log_cursor: 0,
@@ -3058,9 +3075,100 @@ impl App {
         std::time::Duration::from_millis(ms)
     }
 
-    /// How long the main loop may block before the watcher needs attention.
+    /// How long the main loop may block before a watcher needs attention.
+    ///
+    /// The soonest of the sync watcher's and the panes', because a deadline
+    /// that is not the shortest one is a wake-up that arrives late.
     pub fn watch_deadline(&self) -> Option<std::time::Duration> {
-        self.watcher.as_ref()?.next_deadline()
+        let sync = self
+            .watcher
+            .as_ref()
+            .and_then(watch::Watcher::next_deadline);
+
+        self.local_watch
+            .iter()
+            .flatten()
+            .filter_map(watch::Watcher::next_deadline)
+            .chain(sync)
+            .min()
+    }
+
+    /// How long a pane's listing may be out of date.
+    ///
+    /// Short, because this is a redraw of rows already on screen rather than
+    /// a sync: an editor writing a file produces a handful of events over a
+    /// few milliseconds, and a quarter of a second collects them without the
+    /// row visibly lagging the save.
+    const BROWSER_DEBOUNCE: Duration = Duration::from_millis(250);
+
+    /// Keep a watch on each local pane's directory, following them as they
+    /// navigate.
+    ///
+    /// Re-armed rather than moved, because `notify` has no "watch this
+    /// instead" -- and dropping the old watcher is what stops events from the
+    /// directory the pane has left.
+    fn arm_local_watches(&mut self) {
+        for index in 0..self.panes.len() {
+            // A remote pane cannot be watched, and a ghost is standing on a
+            // directory that does not exist to watch.
+            let watchable = !self.panes[index].vfs.has_session() && !self.panes[index].is_ghost();
+            if !watchable {
+                self.local_watch[index] = None;
+                continue;
+            }
+
+            let here = self.panes[index].path().to_path_buf();
+            if self.local_watch[index]
+                .as_ref()
+                .is_some_and(|watcher| watcher.root() == here)
+            {
+                continue;
+            }
+
+            // A failure is not worth a message. The listing is still correct
+            // when it is read, the refresh key still works, and a pane that
+            // announced "could not watch this directory" on every navigation
+            // would be noise about something nobody asked for.
+            self.local_watch[index] =
+                match watch::Watcher::start_shallow(&here, Self::BROWSER_DEBOUNCE) {
+                    Ok(watcher) => Some(watcher),
+                    Err(e) => {
+                        tracing::debug!("not watching {}: {e}", here.display());
+                        None
+                    }
+                };
+        }
+    }
+
+    /// Re-read any local pane whose directory has changed underneath it.
+    ///
+    /// Called once per pass of the loop, before the draw. The reload goes
+    /// through the ordinary request, so it keeps the cursor on the entry it
+    /// was on and costs nothing when nothing has changed.
+    pub fn refresh_changed_panes(&mut self) {
+        // Not while a transfer or a plan is running. Both are busy with these
+        // backends, and a transfer writing into the watched directory would
+        // otherwise have the browser re-listing after every file.
+        if self.transfer_is_active() || self.planning_in_flight() {
+            return;
+        }
+
+        self.arm_local_watches();
+
+        for index in 0..self.panes.len() {
+            let Some(watcher) = &mut self.local_watch[index] else {
+                continue;
+            };
+            if !watcher.poll() {
+                continue;
+            }
+
+            // Taken, not read: the batch has done its job by existing, and
+            // leaving it would re-arm the deadline for ever.
+            let changed = watcher.take().len();
+            tracing::debug!("pane {index}: {changed} change(s) on disk, re-listing");
+            self.panes[index].request_reload();
+        }
     }
 
     /// Give the watcher a chance to notice changes, and act on a ready batch.

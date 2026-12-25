@@ -178,6 +178,13 @@ fn main_loop(terminal: &mut DefaultTerminal, app: &mut App, mouse: bool) -> Resu
         // keystrokes is also the only safe moment for it: a pane with a
         // session lends its backend out to do this, and nothing else may be
         // part-way through using it.
+        // A file written by something else -- an editor in another window --
+        // changes nothing about a listing that was read before it. This
+        // notices, and asks for the re-read that `begin_listings` then
+        // starts, so the rows on screen keep describing the files that are
+        // there.
+        app.refresh_changed_panes();
+
         app.begin_listings();
 
         terminal.draw(|frame| ui::draw(frame, app))?;

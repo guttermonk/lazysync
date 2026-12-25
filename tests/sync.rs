@@ -2128,6 +2128,109 @@ fn an_idle_watcher_lets_the_loop_block() {
     );
 }
 
+// ── A listing that keeps up with the disk ───────────────────────────────────
+
+/// Drive the loop the way `tui::main_loop` does, until the row changes.
+fn pump_browser(h: &mut Harness, name: &str, until: impl Fn(u64) -> bool) -> u64 {
+    for _ in 0..3_000 {
+        h.app.refresh_changed_panes();
+        h.app.begin_listings();
+        h.app.collect_listings();
+
+        let size = h.app.panes[0]
+            .entries()
+            .iter()
+            .find(|e| e.name == name)
+            .map(|e| e.size)
+            .unwrap_or(0);
+        if until(size) {
+            return size;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the row never caught up with the file");
+}
+
+/// **The reported bug.** A file written by something else keeps showing the
+/// size it had when the pane last read the directory.
+///
+/// Everything that changes a file through lazysync re-reads afterwards -- an
+/// edit, a rename, a transfer -- so the gap is exactly the case of an editor
+/// in another window, which is where it was found: a `.php` saved at 18:25
+/// still listed at its 18:12 size minutes later.
+#[test]
+fn a_file_changed_by_something_else_updates_in_the_pane() {
+    let mut h = Harness::new(Config::default());
+    let file = h.left().join("communication.php");
+    write(&file, "small", 1_000_000);
+    h.refresh();
+
+    let before = h.app.panes[0]
+        .entries()
+        .iter()
+        .find(|e| e.name == "communication.php")
+        .expect("the file is listed")
+        .size;
+    assert_eq!(before, 5);
+
+    // One pass of the loop, which is what arms the watch. The real loop runs
+    // this before every draw, so by the time anything is on screen to be
+    // wrong, the directory is being watched.
+    h.app.refresh_changed_panes();
+
+    // Saved by something that is not lazysync.
+    fs::write(&file, "a good deal longer than it was").unwrap();
+
+    let after = pump_browser(&mut h, "communication.php", |size| size > 5);
+    assert_eq!(after, 30, "the row has to describe the file on disk");
+}
+
+/// And the watch follows the pane rather than the directory it started in.
+#[test]
+fn the_watch_moves_with_the_pane() {
+    let mut h = Harness::new(Config::default());
+    fs::create_dir_all(h.left().join("library")).unwrap();
+    write(
+        &h.left().join("library/communication.php"),
+        "small",
+        1_000_000,
+    );
+    h.refresh();
+
+    h.app.handle(lazysync::keys::Action::MoveTop);
+    h.press("l");
+    h.app.refresh_changed_panes();
+    assert!(h.app.panes[0].path().ends_with("library"));
+
+    fs::write(
+        h.left().join("library/communication.php"),
+        "a good deal longer than it was",
+    )
+    .unwrap();
+
+    let after = pump_browser(&mut h, "communication.php", |size| size > 5);
+    assert_eq!(after, 30);
+}
+
+/// A remote pane is never watched: the question is free over inotify and a
+/// round trip over a network.
+#[test]
+fn a_remote_pane_is_not_watched() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("a.txt"), "x", 1_000_000);
+    h.refresh();
+
+    let (open, _) = with_held_session(&mut h);
+    open.store(true, Ordering::Relaxed);
+
+    h.app.refresh_changed_panes();
+
+    assert!(
+        h.app.watch_deadline().is_none(),
+        "an idle browser must not make the loop poll"
+    );
+}
+
 // ── Audit log ───────────────────────────────────────────────────────────────
 
 /// A finished run is recorded, and `sL` opens it.

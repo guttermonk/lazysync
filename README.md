@@ -185,6 +185,19 @@ Against two local directories the walk is inline — `read_dir` cannot block on
 a network, and a thread to save nothing is a worse trade than the frame of
 latency it costs.
 
+### A listing that keeps up with the disk
+
+A local pane watches the directory it is standing on, so a file saved in an
+editor in another window shows its new size and time without a keystroke. The
+watch follows the pane as it navigates, is one directory deep rather than a
+whole tree, and batches a burst of writes into one re-read.
+
+Remote panes are not watched — "has this changed" is free over inotify and a
+round trip over a network, so the remote side keeps its listing until
+something re-reads it: a navigation, a sync, or `ctrl+r`. A plan never uses
+what is on screen; `sp` lists both sides fresh, so a stale row cannot become
+a wrong transfer.
+
 ### Marks scope the sync
 
 `space` marks a row. With anything marked in the pane files are being sent

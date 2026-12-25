@@ -63,8 +63,23 @@ pub struct Watcher {
 }
 
 impl Watcher {
-    /// Start watching `root` recursively.
+    /// Start watching `root` and everything under it.
     pub fn start(root: &Path, debounce: Duration) -> Result<Self, String> {
+        Self::watching(root, debounce, RecursiveMode::Recursive)
+    }
+
+    /// Start watching one directory and not its subdirectories.
+    ///
+    /// What the browser uses to keep a pane's listing true: a pane shows one
+    /// directory, so watching the tree under it would arm thousands of inotify
+    /// watches to answer a question about a dozen rows. The same batching
+    /// applies -- an editor saving a file produces several events, and the
+    /// listing should be re-read once.
+    pub fn start_shallow(root: &Path, debounce: Duration) -> Result<Self, String> {
+        Self::watching(root, debounce, RecursiveMode::NonRecursive)
+    }
+
+    fn watching(root: &Path, debounce: Duration, mode: RecursiveMode) -> Result<Self, String> {
         let (sender, events) = mpsc::channel();
 
         let mut inner =
@@ -80,7 +95,7 @@ impl Watcher {
             .map_err(|e| format!("could not start watching: {e}"))?;
 
         inner
-            .watch(root, RecursiveMode::Recursive)
+            .watch(root, mode)
             .map_err(|e| format!("could not watch {}: {e}", root.display()))?;
 
         Ok(Self {
