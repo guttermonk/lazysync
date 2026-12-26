@@ -105,7 +105,15 @@ fn items(app: &App) -> Vec<(Action, &'static str)> {
         (Action::SyncPush, "push"),
         (Action::SyncPull, "pull"),
         (Action::SyncBisync, "bisync"),
-        (Action::SyncMirror, "mirror"),
+        // "mirror push", not "mirror". It was the one sync label on this bar
+        // that did not say which way it went, sitting between two that did --
+        // and "mirror" on its own reads to plenty of people as *both* sides,
+        // which is the key next to it. The name follows the convention the
+        // rest of the field uses (robocopy's `/MIR`, lftp's `mirror`,
+        // FreeFileSync's Mirror: all one-way, all deleting what the source
+        // does not have), so what was missing was the direction rather than a
+        // different word.
+        (Action::SyncMirror, "mirror push"),
         (Action::SyncProfile, "profile"),
     ]
     .into_iter()

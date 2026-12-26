@@ -235,7 +235,11 @@ mod tests {
     /// stop and notice if that ever changes.
     #[test]
     fn the_form_holds_exactly_these_fields_and_no_secret() {
-        let ids: Vec<FieldId> = ConnectionForm::new().fields.iter().map(|f| f.id).collect();
+        let ids: Vec<FieldId> = ConnectionForm::new(false)
+            .fields
+            .iter()
+            .map(|f| f.id)
+            .collect();
 
         assert_eq!(
             ids,
@@ -323,7 +327,7 @@ mod tests {
     #[test]
     fn every_row_renders() {
         let palette = crate::config::Theme::default().palette().unwrap();
-        let form = ConnectionForm::new();
+        let form = ConnectionForm::new(false);
 
         for (index, field) in form.fields.iter().enumerate() {
             let line = row(field, index == 0, form.is_relevant(field.id), &palette);

@@ -120,14 +120,37 @@ pub struct ConnectionForm {
 
 impl ConnectionForm {
     /// A blank form for a new connection.
-    pub fn new() -> Self {
-        Self::from_bookmark(&Bookmark::from_target("", &Target::new(Protocol::Sftp, "")))
-            .with_editing(None)
+    ///
+    /// `allow_insecure` is `connection.allow_insecure`: with it off, a
+    /// protocol that sends credentials in the clear is not offered at all.
+    /// The connect path refuses one anyway -- this is so the choice is never
+    /// presented as available in the first place.
+    pub fn new(allow_insecure: bool) -> Self {
+        Self::from_bookmark(
+            &Bookmark::from_target("", &Target::new(Protocol::Sftp, "")),
+            allow_insecure,
+        )
+        .with_editing(None)
     }
 
     /// A form populated from an existing bookmark.
-    pub fn edit(bookmark: &Bookmark) -> Self {
-        Self::from_bookmark(bookmark).with_editing(Some(bookmark.name.clone()))
+    pub fn edit(bookmark: &Bookmark, allow_insecure: bool) -> Self {
+        Self::from_bookmark(bookmark, allow_insecure).with_editing(Some(bookmark.name.clone()))
+    }
+
+    /// The protocols the choice field offers.
+    ///
+    /// An insecure one the bookmark *already uses* stays on the list even
+    /// when the setting is off. Dropping it would leave the field showing
+    /// `sftp` over a bookmark that says `ftp`, and saving would then rewrite
+    /// the protocol to something nobody chose -- a silent edit, made by a
+    /// safety setting, to the one field it is supposed to be strict about.
+    /// It is shown, it can be changed, and opening it is still refused.
+    fn offered(allow_insecure: bool, current: Protocol) -> Vec<Protocol> {
+        Protocol::ALL
+            .into_iter()
+            .filter(|protocol| allow_insecure || !protocol.is_insecure() || *protocol == current)
+            .collect()
     }
 
     fn with_editing(mut self, editing: Option<String>) -> Self {
@@ -135,12 +158,10 @@ impl ConnectionForm {
         self
     }
 
-    fn from_bookmark(bookmark: &Bookmark) -> Self {
-        let protocols: Vec<String> = Protocol::ALL
-            .iter()
-            .map(|p| p.scheme().to_owned())
-            .collect();
-        let protocol_index = Protocol::ALL
+    fn from_bookmark(bookmark: &Bookmark, allow_insecure: bool) -> Self {
+        let offered = Self::offered(allow_insecure, bookmark.protocol);
+        let protocols: Vec<String> = offered.iter().map(|p| p.scheme().to_owned()).collect();
+        let protocol_index = offered
             .iter()
             .position(|p| *p == bookmark.protocol)
             .unwrap_or(0);
@@ -504,8 +525,9 @@ impl ConnectionForm {
 }
 
 impl Default for ConnectionForm {
+    /// Secure protocols only, like the setting it mirrors.
     fn default() -> Self {
-        Self::new()
+        Self::new(false)
     }
 }
 
@@ -536,7 +558,7 @@ mod tests {
     /// no caret and they are the only way to change the value.
     #[test]
     fn the_arrows_still_cycle_a_choice_field() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = form
             .fields
             .iter()
@@ -555,7 +577,7 @@ mod tests {
     /// which is what cycling a text field amounted to.
     #[test]
     fn the_arrows_move_the_caret_on_a_text_field() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = form
             .fields
             .iter()
@@ -581,7 +603,7 @@ mod tests {
 
     #[test]
     fn a_new_form_defaults_to_sftp_and_agent_auth() {
-        let form = ConnectionForm::new();
+        let form = ConnectionForm::new(false);
         let bookmark = {
             let mut f = form.clone();
             set(&mut f, FieldId::Name, "www");
@@ -612,7 +634,7 @@ mod tests {
         original.sync_profile = Some("deploy".into());
         original.sync_browse = true;
 
-        let form = ConnectionForm::edit(&original);
+        let form = ConnectionForm::edit(&original, false);
         assert_eq!(form.editing.as_deref(), Some("prod"));
         assert_eq!(
             form.to_bookmark().unwrap(),
@@ -623,21 +645,21 @@ mod tests {
 
     #[test]
     fn a_name_is_required() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Host, "box");
         assert!(form.to_bookmark().unwrap_err().contains("name"));
     }
 
     #[test]
     fn a_host_is_required() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Name, "www");
         assert!(form.to_bookmark().unwrap_err().contains("host"));
     }
 
     #[test]
     fn whitespace_only_values_count_as_empty() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Name, "   ");
         set(&mut form, FieldId::Host, "box");
         assert!(form.to_bookmark().is_err());
@@ -645,7 +667,7 @@ mod tests {
 
     #[test]
     fn a_bad_port_is_reported_rather_than_dropped() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Name, "www");
         set(&mut form, FieldId::Host, "box");
         set(&mut form, FieldId::Port, "not-a-port");
@@ -656,7 +678,7 @@ mod tests {
 
     #[test]
     fn an_empty_port_means_the_protocol_default() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Name, "www");
         set(&mut form, FieldId::Host, "box");
 
@@ -667,7 +689,7 @@ mod tests {
 
     #[test]
     fn text_fields_take_typed_characters() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = 0; // Name
         assert!(form.takes_text());
 
@@ -702,7 +724,7 @@ mod tests {
     /// be selected and typed into even though nothing would read it.
     #[test]
     fn moving_down_skips_a_field_the_auth_method_makes_irrelevant() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set_auth(&mut form, "password");
 
         assert!(
@@ -720,7 +742,7 @@ mod tests {
 
     #[test]
     fn moving_up_skips_it_too() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set_auth(&mut form, "password");
         form.cursor = at(&form, FieldId::RemotePath);
 
@@ -731,7 +753,7 @@ mod tests {
     /// The mirror case: with key auth it is `remember password` that is inert.
     #[test]
     fn the_other_auth_method_skips_the_other_field() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set_auth(&mut form, "key");
 
         assert!(!form.is_relevant(FieldId::RememberPassword));
@@ -756,7 +778,7 @@ mod tests {
     #[test]
     fn every_relevant_field_is_still_reachable_by_walking_down() {
         for method in ["password", "key", "agent"] {
-            let mut form = ConnectionForm::new();
+            let mut form = ConnectionForm::new(false);
             set_auth(&mut form, method);
 
             form.cursor = 0;
@@ -784,7 +806,7 @@ mod tests {
     /// one would silently do nothing.
     #[test]
     fn choice_fields_do_not_take_text() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = form
             .fields
             .iter()
@@ -798,7 +820,7 @@ mod tests {
 
     #[test]
     fn choices_cycle_both_ways_and_wrap() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = form
             .fields
             .iter()
@@ -819,7 +841,7 @@ mod tests {
 
     #[test]
     fn flags_toggle() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         form.cursor = form
             .fields
             .iter()
@@ -840,7 +862,7 @@ mod tests {
     /// cursor no longer stops on a dimmed field.
     #[test]
     fn the_cursor_stops_at_the_ends() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
 
         form.move_cursor(-5);
         assert_eq!(form.cursor, 0);
@@ -859,7 +881,7 @@ mod tests {
     /// than hidden, so rows do not jump around as you cycle the choice.
     #[test]
     fn relevance_follows_the_auth_method() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
 
         choose(&mut form, FieldId::Auth, "agent");
         assert!(!form.is_relevant(FieldId::IdentityFile));
@@ -881,7 +903,7 @@ mod tests {
     /// explicitly rather than only via the round-trip test.
     #[test]
     fn the_local_path_survives_a_save() {
-        let mut form = ConnectionForm::new();
+        let mut form = ConnectionForm::new(false);
         set(&mut form, FieldId::Name, "www");
         set(&mut form, FieldId::Host, "box");
         set(&mut form, FieldId::LocalPath, "/home/greg/proj");
@@ -892,7 +914,7 @@ mod tests {
 
     #[test]
     fn every_field_has_a_hint() {
-        for field in ConnectionForm::new().fields {
+        for field in ConnectionForm::new(false).fields {
             assert!(
                 !field.hint.is_empty(),
                 "{:?} has no hint, so the form cannot explain it",

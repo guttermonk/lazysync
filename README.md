@@ -129,7 +129,7 @@ generated from, so the footers follow your config rather than this page.
 | Connection list | `enter` open · `n` add · `e` edit · `dd` delete · `/` filter |
 | Browser | `h` `j` `k` `l` navigate · `tab` other pane · `/` search · `space` mark · `o` sort · `c` connections · `?` help · `q` quit |
 | Toggles | `S` synchronized browsing · `u` union view · `.` hidden files |
-| Sync | `sp` push · `sl` pull · `sm` mirror · `sb` bisync · `ss` profile · `sw` watch · `sL` audit log |
+| Sync | `sp` push · `sl` pull · `sm` mirror push · `sb` bisync · `ss` profile · `sw` watch · `sL` audit log |
 | Files | `e` edit · `a` new file · `A` new directory · `r` rename · `dd` delete · `p` permissions |
 | On a file | `enter` default sync · `shift+enter` or `gx` open externally |
 
@@ -153,11 +153,18 @@ Each pane is labelled with the backend it is actually showing — `local`,
 | `sb` | both ways | a file deleted on either side, on the other — once a snapshot exists |
 | `ss` | whatever the connection's profile says | — |
 
-`sm` and `sb` are the pair worth care. A **mirror** has a source of truth:
-run it the day you forgot which pane you were in and it removes the files you
-meant to fetch. A **two-way sync** has none — each side's changes travel to
-the other, and a stored snapshot is what distinguishes "created over there"
-from "deleted over here".
+`sm` and `sb` are the pair worth care. A **mirror** is one-way and has a
+source of truth: run it the day you forgot which pane you were in and it
+removes the files you meant to fetch. A **two-way sync** has none — each
+side's changes travel to the other, and a stored snapshot is what
+distinguishes "created over there" from "deleted over here".
+
+The name follows the convention the rest of the field uses — `robocopy /MIR`,
+`lftp mirror`, FreeFileSync's Mirror, `rclone sync` — all of which are one-way
+and all of which delete what the source does not have. If "mirror" reads to
+you as *both ways*, the key you want is `sb`. The key bar says `mirror push`
+rather than `mirror` for exactly that reason: it was the one sync label that
+named no direction, between two that did.
 
 Both open the same plan, and both route deletions to `.lazysync-backup/`
 unless you say otherwise.
@@ -292,6 +299,12 @@ a path to the executor.
 rather than source and destination: a bisync carries rows going both ways, so
 naming them by role would have the same column mean different things on
 different lines.
+
+**Times are shown in your timezone**, on both sides and everywhere else —
+panes, plan, audit log. They are *stored and compared* in UTC, because a
+comparison between two backends has to be on one clock and FTP reports UTC,
+but showing it made every local file wrong by your offset: a file saved at
+18:25 read as `00:12` the next day.
 
 **A file judged identical can be sent anyway.** Put the cursor on a row in
 *Skipped, identical* and press `space`: it moves to *Overwrite*, marked
@@ -637,6 +650,21 @@ no accept-invalid-certificate option, deliberately: a session that trusted
 anything would be worse than a plaintext one, because the scheme on screen
 would say it was safe. Plain `ftp://` is never silently upgraded either.
 
+**Plain FTP is refused by default.** It sends the password and every byte of
+every file in the clear, so `connection.allow_insecure` is `false` out of the
+box: `ftp` is not offered when adding a connection, and a bookmark that
+already names it — hand-written, imported, or made before the setting existed
+— is refused when you open it rather than only hidden from a menu. Set it to
+`true` for a legacy server that speaks nothing else.
+
+Nothing else is blocked, and the reasons are worth knowing: FTPS is TLS with
+the certificate checked, SFTP and SCP are SSH with the host key checked
+against `known_hosts`, and `rclone://` is whatever the named remote is —
+lazysync cannot see inside `rclone.conf`, so a remote pointing at an `http://`
+server is insecure and this setting cannot tell. S3, SMB and WebDAV are not
+implemented; each has secure and insecure forms that the scheme alone does not
+distinguish, so whoever implements one classifies it then.
+
 ## Configuration
 
 `$XDG_CONFIG_HOME/lazysync/config.toml`. Every option is documented with its
@@ -803,7 +831,7 @@ exact spelling `[keys.*]` accepts, so `SyncMirror` pastes straight into
 `set = [["SyncMirror", "sm"]]`.
 
 ```
-    sm      SyncMirror     One-way: remote ends up identical to local
+    sm      SyncMirror     One-way local to remote; DELETES what is not local
 ```
 
 **The yes/no dialog is its own mode.** `[keys.question]` is separate from

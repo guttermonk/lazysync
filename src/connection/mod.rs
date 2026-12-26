@@ -113,6 +113,34 @@ impl Protocol {
         }
     }
 
+    /// Whether this protocol sends credentials and data in the clear.
+    ///
+    /// **Plain FTP is the one that matters today**, and it is as bad as it
+    /// sounds: the password crosses the network as text, and so does every
+    /// byte of every file. lazysync never silently upgrades it -- `ftp://`
+    /// stays `ftp://` -- because a tool that quietly tried TLS and fell back
+    /// would make the difference invisible, which is the whole problem.
+    ///
+    /// The others, with why:
+    ///
+    /// - **FTPS** is explicit TLS over the ordinary port, verified against
+    ///   the webpki roots. There is no option to skip that check, so there is
+    ///   no way to be on `ftps://` and not be encrypted.
+    /// - **SFTP and SCP** are SSH, with the host key checked against
+    ///   `known_hosts` (see [`crate::vfs::hostkey`]).
+    /// - **rclone** is whatever the named remote is. lazysync cannot see
+    ///   inside `rclone.conf` and does not guess: a remote pointing at an
+    ///   `http://` WebDAV server is insecure and this cannot tell.
+    /// - **S3, SMB and WebDAV** are not implemented. Each has secure and
+    ///   insecure forms that the scheme alone does not distinguish -- SMB1
+    ///   against SMB3, `http` against `https` -- so whoever implements one
+    ///   has to classify it here rather than inherit a `false` that was never
+    ///   a judgement.
+    /// - **Local** is not a network.
+    pub const fn is_insecure(self) -> bool {
+        matches!(self, Self::Ftp)
+    }
+
     /// Whether lazysync can actually connect with this protocol yet.
     ///
     /// The form and the bookmark store accept all of them, so that a config

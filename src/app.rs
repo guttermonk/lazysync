@@ -377,7 +377,11 @@ pub struct App {
     /// Sections currently folded shut.
     pub folded: Vec<Section>,
     /// Which way the plan under review would move files.
-    plan_mode: SyncMode,
+    ///
+    /// `pub(crate)` so the window's own tests can render a plan as each mode:
+    /// what it says about deletions depends on this, and the alternative is a
+    /// setter that exists only for tests.
+    pub(crate) plan_mode: SyncMode,
     /// The pair a bisync plan belongs to: the local root and the remote's
     /// display form. Kept so the snapshot can be written against the same key
     /// it was read with, even if a pane has since moved.
@@ -1077,7 +1081,7 @@ impl App {
             Action::OpenItem | Action::EnterDir => self.open_selected_bookmark(),
 
             Action::NewItem => {
-                self.form = Some(ConnectionForm::new());
+                self.form = Some(ConnectionForm::new(self.config.connection.allow_insecure));
                 self.screen = Screen::Form;
                 self.status = "new connection".into();
             }
@@ -1090,7 +1094,10 @@ impl App {
                     self.status_kind = StatusKind::Problem;
                 }
                 Some(bookmark) => {
-                    self.form = Some(ConnectionForm::edit(bookmark));
+                    self.form = Some(ConnectionForm::edit(
+                        bookmark,
+                        self.config.connection.allow_insecure,
+                    ));
                     self.screen = Screen::Form;
                     self.status.clear();
                 }
@@ -1201,6 +1208,16 @@ impl App {
             return;
         }
 
+        // Before the password prompt, not after it. `finish_open` refuses
+        // this too -- it is the funnel every path reaches -- but a refusal
+        // that arrives only once you have typed a password into a dialog has
+        // already taken the credential somewhere it did not need to go.
+        if let Some(refusal) = self.insecure_refusal(target.protocol) {
+            self.status = refusal;
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
         // Only the SSH family has a host key to check. For the others there is
         // nothing to establish before collecting a credential -- which is
         // itself worth knowing: an FTP password goes to whatever answered on
@@ -1297,9 +1314,20 @@ impl App {
     /// establish a session the same way the UI does rather than a way that
     /// only tests use.
     pub fn finish_open(&mut self, bookmark: &Bookmark, secret: Option<&Secret>) {
-        self.status = format!("connecting to {}...", bookmark.name);
-
         let target = bookmark.target();
+
+        // Refused here rather than only hidden from the protocol field, which
+        // is the difference between a setting and a decoration: a bookmark
+        // can arrive from a file somebody wrote by hand, from an import, or
+        // from a version of lazysync that predates the setting, and every one
+        // of those reaches this function.
+        if let Some(refusal) = self.insecure_refusal(target.protocol) {
+            self.status = refusal;
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        self.status = format!("connecting to {}...", bookmark.name);
 
         // Boxed as `dyn Vfs` because rclone's backend is a different type
         // from the `remotefs` adapter, and `open_connection` only ever needed
@@ -2042,6 +2070,35 @@ impl App {
     /// Whether a walk is out on a worker thread.
     pub const fn planning_in_flight(&self) -> bool {
         self.planning.is_some()
+    }
+
+    /// Why this protocol will not be opened, if it will not be.
+    ///
+    /// `None` when the protocol is fine or the setting allows it. The message
+    /// names both the protocol and the way to permit it: a refusal that does
+    /// not say how to say yes sends people editing files at random, and the
+    /// case this exists for -- a legacy server that speaks nothing but plain
+    /// FTP -- is real rather than hypothetical.
+    pub fn insecure_refusal(&self, protocol: Protocol) -> Option<String> {
+        if !protocol.is_insecure() || self.config.connection.allow_insecure {
+            return None;
+        }
+
+        Some(format!(
+            "{} sends the password and the files in the clear; set \
+             connection.allow_insecure = true to use it, or use {} instead",
+            protocol.scheme(),
+            Protocol::Ftps.scheme()
+        ))
+    }
+
+    /// Which mode built the plan on screen.
+    ///
+    /// The window needs it to say what it is showing. A push and a mirror
+    /// produce windows that look alike when neither has deletions in it, and
+    /// only one of them was ever going to.
+    pub const fn plan_mode(&self) -> SyncMode {
+        self.plan_mode
     }
 
     /// Ask the walk to stop; a second time, stop waiting for it.

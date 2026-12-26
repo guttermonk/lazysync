@@ -167,14 +167,14 @@ impl Entry {
         if let Some(why) = &self.refused {
             return format!(
                 "{} {} REFUSED: {why}",
-                self.at.format("%Y-%m-%d %H:%M"),
+                crate::ui::format_time(self.at),
                 self.mode
             );
         }
 
         let mut parts = vec![format!(
             "{} {} via {}",
-            self.at.format("%Y-%m-%d %H:%M"),
+            crate::ui::format_time(self.at),
             self.mode,
             self.engine
         )];

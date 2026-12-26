@@ -339,10 +339,9 @@ fn entry_cells<'a>(entry: &Entry, marked: bool, palette: &Palette) -> Vec<Cell<'
     // A backend with no timestamps renders a dash rather than a fabricated
     // date -- S3 listings have no mtime, and inventing one would make the
     // confirmation window's comparison look better founded than it is.
-    let modified = entry.mtime.map_or_else(
-        || "\u{2014}".to_string(),
-        |time| time.format("%Y-%m-%d %H:%M").to_string(),
-    );
+    let modified = entry
+        .mtime
+        .map_or_else(|| "\u{2014}".to_string(), super::format_time);
 
     vec![
         Cell::from(Line::from(Span::styled(name, name_style))),

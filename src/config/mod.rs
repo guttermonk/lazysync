@@ -380,6 +380,24 @@ pub struct Connection {
     /// intercontinental link to answer and short enough that a wedged one
     /// reports while you are still looking at it.
     pub timeout_secs: u64,
+
+    /// Allow protocols that send the password and the files in the clear.
+    ///
+    /// **Off by default**, which means plain `ftp://` is refused: it is not
+    /// offered when adding a connection, and a bookmark that already names it
+    /// -- hand-written, imported, or made before this setting existed -- is
+    /// refused at the moment it is opened rather than only hidden from a
+    /// menu. A setting that filtered a list and let the connection through
+    /// anyway would be decoration.
+    ///
+    /// The refusal names this setting, because "no" without "and here is how
+    /// to say yes" is how people end up editing the wrong file. Legacy
+    /// servers that speak nothing else are a real thing, and this is the
+    /// switch for them.
+    ///
+    /// See [`crate::connection::Protocol::is_insecure`] for what counts and
+    /// why -- in particular why FTPS, SFTP and SCP do not.
+    pub allow_insecure: bool,
 }
 
 impl Default for Connection {
@@ -388,6 +406,7 @@ impl Default for Connection {
             keepalive_secs: 60,
             auto_reconnect: true,
             timeout_secs: 30,
+            allow_insecure: false,
         }
     }
 }

@@ -250,6 +250,29 @@ pub fn shorten_path(path: &str, max: usize) -> String {
     format!("\u{2026}{tail}")
 }
 
+/// Render a timestamp in the reader's own timezone.
+///
+/// **Every time lazysync shows comes through here**, which is the point: a
+/// pane, the confirmation window, the audit log and `lazysync plan` were each
+/// formatting a `DateTime<Utc>` directly, and four places that format a time
+/// are four places that can disagree about which clock it is on.
+///
+/// Stored and compared in UTC, shown local. The storage is not negotiable --
+/// an FTP `MLSD` reports UTC, SFTP reports epoch seconds, and a comparison
+/// between two sides has to be on one clock -- but *showing* UTC made every
+/// local file wrong by the reader's offset. Reported from a save made at
+/// 18:25 that the pane rendered as `00:12` the following day: a time the
+/// user's clock had never displayed, against a file they had just written,
+/// with the date a day out as a bonus.
+///
+/// Both panes convert, so the two columns stay comparable: a remote file
+/// written at the same instant as a local one still shows the same time.
+pub fn format_time(time: chrono::DateTime<chrono::Utc>) -> String {
+    time.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
 /// Render a byte count as something a person reads at a glance.
 ///
 /// Binary units, because this is file sizes and every file manager on the
@@ -280,6 +303,47 @@ pub fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shown in the reader's timezone, not the one it is stored in.
+    ///
+    /// The reported shape: a file saved at 18:25 local rendered as `00:12`
+    /// the next day, because the pane formatted the `DateTime<Utc>` it
+    /// compares with. Pinned against `chrono::Local` rather than a fixed
+    /// offset, since the test runs wherever it runs -- what has to be true is
+    /// that the string is the local rendering of that instant, whatever the
+    /// machine's zone is.
+    #[test]
+    fn times_are_shown_in_the_local_zone() {
+        use chrono::{Local, TimeZone, Utc};
+
+        let instant = Utc.timestamp_opt(1_600_000_000, 0).unwrap();
+
+        assert_eq!(
+            format_time(instant),
+            instant
+                .with_timezone(&Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        );
+    }
+
+    /// Both sides convert, so a remote file written at the same instant as a
+    /// local one still reads as the same time. That is what makes the two
+    /// columns of the confirmation window comparable at a glance.
+    #[test]
+    fn the_same_instant_renders_the_same_from_either_side() {
+        use chrono::{FixedOffset, TimeZone, Utc};
+
+        let instant = Utc.timestamp_opt(1_600_000_000, 0).unwrap();
+        // The same moment, as a backend in another zone might hand it over.
+        let elsewhere = FixedOffset::east_opt(5 * 3600)
+            .unwrap()
+            .timestamp_opt(1_600_000_000, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+
+        assert_eq!(format_time(instant), format_time(elsewhere));
+    }
 
     #[test]
     fn sizes_are_human_readable() {

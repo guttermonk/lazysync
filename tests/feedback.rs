@@ -268,7 +268,10 @@ fn every_sync_direction_announces_itself() {
 
     for (action, expected) in [
         (Action::SyncPull, "planning pull..."),
-        (Action::SyncMirror, "planning mirror..."),
+        // "mirror push", not "mirror": the one sync label that did not say
+        // which way it went, next to two that did -- and read by more than
+        // one person as meaning both ways, which is the key beside it.
+        (Action::SyncMirror, "planning mirror push..."),
         (Action::SyncBisync, "planning bisync..."),
     ] {
         assert!(h.app.announce_work(action), "{action} said nothing");

@@ -336,7 +336,7 @@ fn print_plan(plan: &lazysync::sync::Plan, mode: &str) {
                     "{:>9}  {}",
                     format_size(s.size),
                     s.mtime
-                        .map_or_else(|| "-".into(), |t| t.format("%Y-%m-%d %H:%M").to_string())
+                        .map_or_else(|| "-".into(), lazysync::ui::format_time)
                 ),
                 None => format!("{:>9}  {:16}", "-", "-"),
             };

@@ -965,3 +965,136 @@ fn with_a_filled_cursor_no_name_is_bold() {
         );
     }
 }
+
+// ── Insecure protocols ──────────────────────────────────────────────────────
+
+fn ftp(name: &str, host: &str) -> Bookmark {
+    let mut target = Target::new(Protocol::Ftp, host);
+    target.username = Some("greg".into());
+    Bookmark::from_target(name, &target)
+}
+
+fn allowing_insecure(allow: bool) -> Config {
+    let mut config = Config::default();
+    config.connection.allow_insecure = allow;
+    config
+}
+
+/// The default refuses plain FTP, which sends the password and every byte of
+/// every file in the clear.
+#[test]
+fn plain_ftp_is_refused_by_default() {
+    let mut h = Harness::with_config(&[ftp("legacy", "box")], Config::default());
+
+    h.app.bookmark_cursor = h
+        .app
+        .visible_bookmarks()
+        .iter()
+        .position(|(_, b)| b.name == "legacy")
+        .expect("the bookmark is listed");
+    h.press("l");
+
+    assert_eq!(
+        h.app.screen,
+        Screen::Bookmarks,
+        "it must not have opened: {}",
+        h.app.status
+    );
+    assert!(h.app.status.contains("clear"), "{}", h.app.status);
+    assert!(
+        h.app.status.contains("allow_insecure"),
+        "the refusal has to name the way to say yes: {}",
+        h.app.status
+    );
+    assert!(
+        h.app.status.contains("ftps"),
+        "and the secure alternative: {}",
+        h.app.status
+    );
+}
+
+/// **A bookmark that already names it is refused too.** A setting that only
+/// filtered the protocol field would be decoration: bookmarks arrive from
+/// hand-written files, from imports, and from versions that predate the
+/// setting.
+#[test]
+fn an_existing_ftp_bookmark_is_refused_rather_than_only_hidden() {
+    let mut h = Harness::with_config(&[ftp("legacy", "box")], Config::default());
+
+    // Straight to the open path, as `lazysync open legacy` and the zide
+    // auto-open both do.
+    let bookmark = h.app.store.get("legacy").cloned().expect("the bookmark");
+    h.app.begin_open(&bookmark);
+
+    assert!(h.app.status.contains("clear"), "{}", h.app.status);
+    assert!(!h.app.panes[1].vfs.has_session(), "nothing was opened");
+}
+
+/// And it is allowed when the setting says so: legacy servers that speak
+/// nothing else are real.
+#[test]
+fn allow_insecure_permits_plain_ftp() {
+    let mut h = Harness::with_config(&[ftp("legacy", "box")], allowing_insecure(true));
+
+    let bookmark = h.app.store.get("legacy").cloned().expect("the bookmark");
+    h.app.begin_open(&bookmark);
+
+    // It gets as far as asking for a password, which is as far as a test with
+    // no server can go. What matters is that it was not refused outright.
+    assert!(!h.app.status.contains("in the clear"), "{}", h.app.status);
+}
+
+/// The protocol field does not offer what the setting forbids.
+#[test]
+fn the_form_does_not_offer_an_insecure_protocol() {
+    let mut h = Harness::new(&[]);
+
+    h.press("n");
+    let form = h.app.form.as_ref().expect("the add form");
+    let options = form
+        .fields
+        .iter()
+        .find(|f| f.label == "Protocol")
+        .map(|f| f.value.clone())
+        .expect("a protocol field");
+
+    let lazysync::ui::form::Value::Choice { options, .. } = options else {
+        panic!("the protocol field is a choice");
+    };
+    assert!(options.iter().any(|o| o == "ftps"), "{options:?}");
+    assert!(
+        !options.iter().any(|o| o == "ftp"),
+        "plain ftp must not be offered: {options:?}"
+    );
+}
+
+/// But editing a bookmark that already uses it still shows it, rather than
+/// silently rewriting the protocol to whatever happened to be first.
+#[test]
+fn editing_an_ftp_bookmark_still_shows_its_protocol() {
+    let mut h = Harness::with_config(&[ftp("legacy", "box")], Config::default());
+
+    h.app.bookmark_cursor = h
+        .app
+        .visible_bookmarks()
+        .iter()
+        .position(|(_, b)| b.name == "legacy")
+        .expect("the bookmark is listed");
+    h.press("e");
+
+    let form = h.app.form.as_ref().expect("the edit form");
+    let field = form
+        .fields
+        .iter()
+        .find(|f| f.label == "Protocol")
+        .expect("a protocol field");
+
+    assert_eq!(
+        match &field.value {
+            lazysync::ui::form::Value::Choice { options, selected } => options[*selected].as_str(),
+            other => panic!("the protocol field is a choice, got {other:?}"),
+        },
+        "ftp",
+        "the field has to show what the bookmark says, or saving would change it"
+    );
+}

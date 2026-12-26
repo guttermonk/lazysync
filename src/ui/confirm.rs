@@ -53,7 +53,7 @@ use ratatui::{
 use super::{format_size, hint, shorten_path};
 use crate::{
     app::App,
-    config::Palette,
+    config::{Palette, SyncMode},
     // `Action` is already the plan's action in this file, so the keymap's is
     // aliased rather than shadowing it.
     keys::{Action as KeyAction, Mode},
@@ -165,6 +165,7 @@ pub fn draw(
 ) {
     let palette = &app.palette;
     let policy = DeletePolicy::from_config(&app.config.safety);
+    let mode = app.plan_mode();
 
     // The header grows by a line for each thing the destination cannot carry
     // over. They are properties of the backend, so there are at most two and
@@ -200,7 +201,12 @@ pub fn draw(
     ])
     .areas(area);
 
-    draw_header(frame, plan, &policy, palette, header);
+    // The key that does delete, for a mode that does not. Named from the
+    // keymap rather than written out, like every other key on screen.
+    let mirrors =
+        hint::key_for(app.keymaps.get(Mode::Browser), KeyAction::SyncMirror).unwrap_or_default();
+
+    draw_header(frame, plan, mode, &mirrors, &policy, palette, header);
 
     let block = Block::bordered().border_style(Style::default().fg(
         // A plan containing deletions gets a warning-coloured frame, so the
@@ -222,6 +228,16 @@ pub fn draw(
         .map(|key| format!("{key} to open"))
         .unwrap_or_default();
 
+    // What a `Delete (0)` means under a mode that cannot delete. It is the
+    // place somebody goes to check whether a deletion was noticed, and a bare
+    // zero there answers "no deletions were needed" to a question that was
+    // "were deletions considered at all".
+    let no_deletions = if mode.deletes() {
+        String::new()
+    } else {
+        format!("never in a {}", mode.label())
+    };
+
     let rows: Vec<TableRow<'_>> = list
         .iter()
         .map(|entry| match entry {
@@ -229,7 +245,14 @@ pub fn draw(
                 section,
                 count,
                 folded,
-            } => heading_row(*section, *count, *folded, &unfold, palette),
+            } => {
+                let note = if *section == Section::Delete {
+                    no_deletions.as_str()
+                } else {
+                    ""
+                };
+                heading_row(*section, *count, *folded, &unfold, note, palette)
+            }
             Entry::Row { row, .. } => plan_row(row, palette, inner.width),
         })
         .collect();
@@ -332,18 +355,39 @@ fn selected_row<'a>(list: &[Entry<'a>], cursor: usize) -> Option<&'a Row> {
 fn draw_header(
     frame: &mut Frame<'_>,
     plan: &Plan,
+    mode: SyncMode,
+    mirrors: &str,
     policy: &DeletePolicy,
     palette: &Palette,
     area: Rect,
 ) {
     let width = (area.width as usize).saturating_sub(30) / 2;
 
+    // The mode, not the word "Sync". Both of them sync; the question the
+    // header has to answer first is *which one is this*, because a push and a
+    // mirror produce windows that look identical when neither has a deletion
+    // in it -- and only one of them was ever going to have one. Reported
+    // exactly that way: six files deleted locally, a push planned, and the
+    // conclusion that the planner had not noticed.
+    let title = {
+        let label = mode.label();
+        let mut chars = label.chars();
+        match chars.next() {
+            Some(first) => format!(" {}{}  ", first.to_uppercase(), chars.as_str()),
+            None => " Sync  ".to_string(),
+        }
+    };
+
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                " Sync  ",
+                title,
                 Style::default()
-                    .fg(palette.accent)
+                    .fg(if mode.deletes() {
+                        palette.warn
+                    } else {
+                        palette.accent
+                    })
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -392,13 +436,30 @@ fn draw_header(
             ),
             // Said out loud, because agreeing to "delete" when it means
             // "moved aside" and when it means "gone" are different decisions.
+            //
+            // And only where it can happen. On a push this line used to
+            // announce where deletions go, under a plan that has no way to
+            // produce one -- which reads as a promise that deletions were
+            // considered.
             Span::styled(
-                policy.describe(),
-                Style::default().fg(if matches!(policy, DeletePolicy::Remove) {
-                    palette.warn
+                if mode.deletes() {
+                    policy.describe().to_string()
+                } else if mirrors.is_empty() {
+                    format!("a {} never deletes", mode.label())
                 } else {
-                    palette.dim
-                }),
+                    // The key that does, because "this one does not delete"
+                    // leaves somebody who wanted a deletion with nowhere to
+                    // go. From the keymap, like every other key named on
+                    // screen.
+                    format!("a {} never deletes -- {mirrors} mirrors", mode.label())
+                },
+                Style::default().fg(
+                    if mode.deletes() && matches!(policy, DeletePolicy::Remove) {
+                        palette.warn
+                    } else {
+                        palette.dim
+                    },
+                ),
             ),
         ]),
     ];
@@ -421,6 +482,7 @@ fn heading_row<'a>(
     count: usize,
     folded: bool,
     unfold: &str,
+    note: &str,
     palette: &Palette,
 ) -> TableRow<'a> {
     let color = match section {
@@ -447,11 +509,17 @@ fn heading_row<'a>(
         ))),
         Cell::from(""),
         Cell::from(""),
+        // The margin carries whichever of the two applies. A note explaining
+        // the count goes here rather than beside the title, where the name
+        // column is 30-odd characters and would cut it -- and a heading that
+        // says "a push never d" is worse than one that says nothing. The
+        // sentence it abbreviates is in the header, which has the width for
+        // it.
         Cell::from(Line::from(Span::styled(
-            if folded {
-                unfold.to_string()
-            } else {
-                String::new()
+            match (folded, note.is_empty()) {
+                (true, _) => unfold.to_string(),
+                (false, false) => fit(note, CHANGE_WIDTH),
+                (false, true) => String::new(),
             },
             Style::default().fg(palette.dim),
         ))),
@@ -626,7 +694,7 @@ fn side<'a>(value: Option<Side>, palette: &Palette, included: bool) -> Line<'a> 
                 // A dash, never a fabricated date: on S3 there is no mtime,
                 // and 1970 would read as a real timestamp.
                 || "\u{2014}".to_string(),
-                |t| t.format("%Y-%m-%d %H:%M").to_string(),
+                super::format_time,
             );
             Line::from(Span::styled(
                 format!("{:>8}  {time}", format_size(side.size)),
@@ -1031,12 +1099,25 @@ mod tests {
     /// The whole window, as text, so the layout can be asserted rather than
     /// described.
     fn render(plan: &Plan, cursor: usize, width: u16, height: u16) -> Vec<String> {
+        render_as(plan, SyncMode::Push, cursor, width, height)
+    }
+
+    /// The window as drawn for a given mode, which decides what it says about
+    /// deletions.
+    fn render_as(
+        plan: &Plan,
+        mode: SyncMode,
+        cursor: usize,
+        width: u16,
+        height: u16,
+    ) -> Vec<String> {
         use ratatui::{backend::TestBackend, Terminal};
 
         let dir = tempfile::tempdir().unwrap();
         let here = dir.path().to_path_buf();
         let mut app =
             crate::app::App::new(crate::config::Config::default(), here.clone(), here).unwrap();
+        app.plan_mode = mode;
 
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         let mut hits = super::super::HitMap::default();
@@ -1113,6 +1194,63 @@ mod tests {
             footer.contains("forced \u{2014} same size and time"),
             "{footer}"
         );
+    }
+
+    /// **The window has to say which mode built it.**
+    ///
+    /// Reported as a planner that missed six deleted files. It had not: the
+    /// mode was a push, which never deletes, and nothing on screen said so.
+    /// A push and a mirror that found nothing to remove produced windows that
+    /// read identically -- `Delete (0)`, and a header announcing where
+    /// deletions would go.
+    #[test]
+    fn a_push_says_that_it_never_deletes() {
+        let drawn = render_as(&sample(), SyncMode::Push, 0, 110, 18).join("\n");
+
+        assert!(
+            drawn.contains("Push"),
+            "the first word names the mode: {drawn}"
+        );
+        assert!(
+            drawn.contains("push never deletes"),
+            "and the header says what that means: {drawn}"
+        );
+
+        // The count is explained where it is read -- in the margin, which has
+        // the width for a short form. The sentence is in the header.
+        let heading = drawn
+            .lines()
+            .find(|line| line.contains("Delete ("))
+            .expect("the delete heading");
+        assert!(
+            heading.contains("never in a push"),
+            "the count has to be explained where it is read: {heading:?}"
+        );
+        assert!(
+            !heading.contains('\u{2026}'),
+            "and must not be cut to fit: {heading:?}"
+        );
+        assert!(
+            drawn.contains("mirrors"),
+            "and the key that does delete is named: {drawn}"
+        );
+
+        // The policy belongs to a plan that can act on it, and not here.
+        assert!(
+            !drawn.contains("lazysync-backup"),
+            "a push must not advertise where its deletions go: {drawn}"
+        );
+    }
+
+    /// A mirror still says where its deletions go, which is the decision that
+    /// line exists for.
+    #[test]
+    fn a_mirror_still_names_its_delete_policy() {
+        let drawn = render_as(&sample(), SyncMode::MirrorPush, 0, 110, 18).join("\n");
+
+        assert!(drawn.contains("Mirror push"), "{drawn}");
+        assert!(drawn.contains("lazysync-backup"), "{drawn}");
+        assert!(!drawn.contains("never deletes"), "{drawn}");
     }
 
     /// The columns say what they hold.

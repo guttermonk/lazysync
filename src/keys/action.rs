@@ -318,7 +318,10 @@ impl Action {
 
             Self::SyncPush => "One-way local to remote; deletes nothing",
             Self::SyncPull => "One-way remote to local; deletes nothing",
-            Self::SyncMirror => "One-way: remote ends up identical to local",
+            // The only sync key that removes files, and the description has
+            // to be the place that says so. "Ends up identical" is true and
+            // implies it; a reader deciding which key to press needs the verb.
+            Self::SyncMirror => "One-way local to remote; DELETES what is not local",
             Self::SyncProfile => "Sync as this connection's profile says",
             Self::SyncBisync => "Two-way: each change travels to the other side",
             Self::TogglePause => "Pause or resume the transfer",
@@ -411,7 +414,7 @@ impl Action {
 
             Self::SyncPush => "push",
             Self::SyncPull => "pull",
-            Self::SyncMirror => "mirror",
+            Self::SyncMirror => "mirror push",
             Self::SyncProfile => "profile",
             Self::SyncBisync => "bisync",
             Self::TogglePause => "pause",

@@ -95,6 +95,26 @@ auto_reconnect = true
 # enough that a wedged one reports while you are still looking at it.
 timeout_secs = 30
 
+# Allow protocols that send the password and the files in the clear.
+#
+# Off by default, which means plain `ftp://` is refused: it is not offered
+# when adding a connection, and a bookmark that already names it -- written by
+# hand, imported, or made before this setting existed -- is refused when it is
+# opened rather than only hidden from a menu.
+#
+# What this does *not* block, and why:
+#   ftps  explicit TLS on the ordinary port, verified against the webpki
+#         roots. There is no option to skip that check.
+#   sftp  SSH, with the host key checked against known_hosts.
+#   scp   the same.
+# rclone  whatever the named remote is. lazysync cannot see inside
+#         rclone.conf, so a remote pointing at an http:// server is insecure
+#         and this cannot tell.
+#
+# Turn it on for a legacy server that speaks nothing else -- they exist -- and
+# know that anyone on the path can read the password and the files.
+allow_insecure = false
+
 # ─── Editor ──────────────────────────────────────────────────────────────────
 
 [editor]
