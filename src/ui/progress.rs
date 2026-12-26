@@ -23,6 +23,9 @@ use crate::{
     keys::{Action, Keymap, Mode},
     sync::{
         executor::Outcome,
+        // Aliased: `keys::Action` is already `Action` in this file, and a
+        // row's action is a different thing entirely.
+        plan::Action as PlanAction,
         transfer::{format_duration, State, Transfer},
     },
 };
@@ -83,10 +86,22 @@ fn draw_header(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, ar
             ]),
             Line::from(Span::styled(
                 format!(
-                    " {} of {}  \u{b7}  {} files left  \u{b7}  {}",
-                    format_size(transfer.bytes_done()),
-                    format_size(transfer.total_bytes()),
-                    transfer.remaining_files(),
+                    " {}  \u{b7}  {} of {} done  \u{b7}  {}",
+                    // `0 B of 0 B` is what a plan that deletes a hundred and
+                    // fifty files and sends nothing had to say for itself.
+                    // True, and no use to anyone, so the byte count is left
+                    // out where there are no bytes.
+                    if transfer.total_bytes() > 0 {
+                        format!(
+                            "{} of {}",
+                            format_size(transfer.bytes_done()),
+                            format_size(transfer.total_bytes())
+                        )
+                    } else {
+                        "no bytes to move".to_string()
+                    },
+                    transfer.rows_done(),
+                    transfer.planned_rows(),
                     rate_and_eta(transfer),
                 ),
                 Style::default().fg(palette.dim),
@@ -117,21 +132,32 @@ fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area
     let [current_area, total_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
 
-    // The file in flight.
+    // The file in flight -- or, where there is no such thing, the last row
+    // that finished. A deletion has no bytes to show a bar for and nothing in
+    // flight to name, so a mirror removing a hundred and fifty files sat on
+    // `(between files)` and an empty bar for its whole run: a screen with no
+    // evidence on it that anything was happening at all.
     let current = transfer.current();
-    let title = current.as_ref().map_or_else(
-        || " (between files) ".to_string(),
-        |c| {
-            format!(
-                " {} ",
-                shorten_path(
-                    &c.path.display().to_string(),
-                    (area.width as usize).saturating_sub(20)
-                )
-            )
-        },
-    );
+    let room = (area.width as usize).saturating_sub(20);
 
+    let title = match (&current, transfer.last_done()) {
+        (Some(c), _) => format!(" {} ", shorten_path(&c.path.display().to_string(), room)),
+        (None, Some((action, path))) => format!(
+            " {} {} ",
+            match action {
+                PlanAction::Delete => "deleted",
+                PlanAction::CreateDir => "made",
+                _ => "done",
+            },
+            shorten_path(&path.display().to_string(), room)
+        ),
+        (None, None) => " (between files) ".to_string(),
+    };
+
+    // The bar belongs to the file in flight. A row with none -- a deletion,
+    // which is done or not done -- leaves it empty rather than inventing
+    // motion for it; the aggregate bar below is the one that moves, and with
+    // deletions counted it now does.
     let fraction = current.as_ref().map_or(0.0, |c| c.fraction());
 
     frame.render_widget(

@@ -175,6 +175,17 @@ struct Active {
     resumed_from: u64,
 }
 
+impl Active {
+    /// How much of this file has gone, for the aggregate bar.
+    fn fraction(&self) -> f64 {
+        if self.total == 0 {
+            // A zero-length file is complete the moment it is created.
+            return 1.0;
+        }
+        (self.done as f64 / self.total as f64).clamp(0.0, 1.0)
+    }
+}
+
 /// A plan being applied.
 pub struct Transfer {
     plan: Plan,
@@ -203,6 +214,13 @@ pub struct Transfer {
     /// An external tool moving the bytes, if one was chosen. Stepped before
     /// the native queue, and dropped once it exits.
     delegated: Option<super::delegate::Delegated>,
+
+    /// How many rows the run began with, for the aggregate bar.
+    ///
+    /// Taken once, at the start: the queue drains as it goes, so it cannot
+    /// answer this later, and a denominator that shrinks with the numerator
+    /// is a bar that never moves.
+    planned_rows: usize,
 
     /// Rows dropped because the session died before they were reached.
     ///
@@ -292,6 +310,11 @@ impl Transfer {
         let queue: VecDeque<usize> = transfers.into_iter().chain(deletions).collect();
         let now = Instant::now();
 
+        // Taken before the queue is handed over, because the queue drains as
+        // it goes: a denominator that shrinks with the numerator is a bar
+        // that never moves.
+        let planned_rows = queue.len() + directories.len();
+
         Self {
             state: if queue.is_empty()
                 && plan.required_directories().is_empty()
@@ -313,6 +336,7 @@ impl Transfer {
             started: now,
             sample: (now, 0),
             rate_bytes_per_sec: 0.0,
+            planned_rows,
             directories,
         }
     }
@@ -348,12 +372,56 @@ impl Transfer {
         })
     }
 
-    /// How far through the whole plan, by bytes.
+    /// The most recent row the run finished, for the rows that have no
+    /// in-flight state of their own.
+    ///
+    /// A deletion is done or not done -- there is nothing to show a bar for,
+    /// and nothing sets `current`. So a mirror removing a hundred and fifty
+    /// files showed `(between files)` and an empty bar for the whole run,
+    /// which is a screen with no evidence on it that anything was happening.
+    /// What it can show is the last one that went.
+    pub fn last_done(&self) -> Option<(Action, &Path)> {
+        let applied = self.report.applied.last()?;
+        Some((applied.action, applied.path.as_path()))
+    }
+
+    /// How far through the whole plan, by rows, counting the one in flight
+    /// for however much of it has gone.
+    ///
+    /// **Not by bytes.** Bytes are the right measure inside a file and the
+    /// wrong one for a plan: a mirror that deletes a hundred and fifty files
+    /// moves none, so the bar sat at `0% of the plan` through the entire run
+    /// and jumped to 100% when it ended. The one number it could have shown
+    /// -- how many of the hundred and fifty were done -- was right there.
+    ///
+    /// Rows alone would be as bad the other way: a plan of one large file
+    /// would sit at 0% until it finished. So the row in flight contributes
+    /// its own fraction, which is bytes for a transfer and nothing for a
+    /// deletion -- a deletion is done or not done, and it is not in flight
+    /// long enough to show.
     pub fn fraction(&self) -> f64 {
-        if self.total_bytes == 0 {
+        if self.planned_rows == 0 {
             return if self.is_finished() { 1.0 } else { 0.0 };
         }
-        (self.bytes_done as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
+
+        let done = self.rows_done() as f64 + self.active.as_ref().map_or(0.0, Active::fraction);
+        (done / self.planned_rows as f64).clamp(0.0, 1.0)
+    }
+
+    /// Rows finished, derived rather than counted.
+    ///
+    /// Everything left to do is in one of the three places the queue draws
+    /// from, so what is done is what is not in them. Keeping a tally instead
+    /// would mean incrementing it at a dozen call sites, one of which would
+    /// eventually be missed.
+    pub fn rows_done(&self) -> usize {
+        let left = self.queue.len() + self.directories.len() + usize::from(self.active.is_some());
+        self.planned_rows.saturating_sub(left)
+    }
+
+    /// How many rows the run started with.
+    pub const fn planned_rows(&self) -> usize {
+        self.planned_rows
     }
 
     pub const fn bytes_done(&self) -> u64 {
@@ -1541,7 +1609,7 @@ mod dropped_session {
     use super::{
         super::{
             executor::Outcome,
-            plan::{self, Plan},
+            plan::{self, Action, Plan},
             safety::DeletePolicy,
         },
         Settings, Transfer,
@@ -1672,6 +1740,68 @@ mod dropped_session {
             rows,
             ..Plan::default()
         }
+    }
+
+    /// **A plan that moves no bytes still has to show progress.**
+    ///
+    /// Reported from a mirror removing a hundred and fifty files: `0% of the
+    /// plan` for the whole run, then 100% the instant it ended. The bar was
+    /// measuring bytes, a deletion moves none, so the only number it could
+    /// show was zero -- while the number it wanted, how many of the hundred
+    /// and fifty were gone, was sitting in the queue.
+    #[test]
+    fn a_deletion_only_plan_moves_its_bar() {
+        use crate::vfs::LocalFs;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for i in 0..4 {
+            std::fs::write(root.join(format!("gone-{i}.jpg")), b"x").unwrap();
+        }
+
+        let mut plan = Plan::default();
+        plan.rows = (0..4)
+            .map(|i| {
+                plan::delete_row(
+                    PathBuf::from(format!("gone-{i}.jpg")),
+                    &entry(&format!("gone-{i}.jpg")),
+                    crate::sync::compare::Method::SizeOnly,
+                    1,
+                )
+            })
+            .collect();
+
+        let mut queue = Transfer::new(plan, Settings::transient(DeletePolicy::Remove));
+        assert_eq!(queue.planned_rows(), 4);
+        assert!(
+            queue.fraction() < f64::EPSILON,
+            "nothing has happened yet: {}",
+            queue.fraction()
+        );
+
+        let mut local = LocalFs::new();
+        let mut remote = LocalFs::new();
+        let mut seen = Vec::new();
+        while !queue.step(&mut local, &root, &mut remote, &root) {
+            seen.push(queue.fraction());
+        }
+
+        // The point: it moved on the way, rather than jumping from nothing to
+        // everything at the end.
+        assert!(
+            seen.iter().any(|f| *f > 0.0 && *f < 1.0),
+            "the bar never showed partial progress: {seen:?}"
+        );
+        assert_eq!(queue.rows_done(), 4);
+        assert!((queue.fraction() - 1.0).abs() < f64::EPSILON);
+
+        // And the screen has something to name while it runs.
+        assert!(
+            queue
+                .last_done()
+                .is_some_and(|(action, _)| action == Action::Delete),
+            "a deletion-only run must still say what it just did"
+        );
     }
 
     /// **The reported run.** 150 deletions, an FTPS session that had already
