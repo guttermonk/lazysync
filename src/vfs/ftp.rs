@@ -427,15 +427,38 @@ fn is_total_line(line: &str) -> bool {
 /// rounded to the minute, or to midnight on anything older than six months --
 /// the two never agree, and *every* overwrite is skipped as stale. One `.`
 /// out of place in which command answers makes the sync silently do nothing.
-pub(super) fn stat_mlst(client: &mut FtpFs, path: &Path) -> Option<File> {
+/// **A definite "it is not there" is kept rather than dropped**, which is the
+/// difference between asking once and killing the session. `remotefs-ftp`'s
+/// own stat lists the *parent* -- and when the parent does not exist, its
+/// `LIST` is accepted and then refused at completion, which it reads as a
+/// control channel out of sync and answers by marking the whole connection
+/// unusable. Every call after that fails, whatever it is about.
+///
+/// So a reply that says the path is missing comes back as missing, and the
+/// fallback is never reached. `None` means only "this did not answer the
+/// question" -- no `MLST`, or a line that would not parse -- which is the one
+/// case where asking the other way is worth it.
+pub(super) fn stat_mlst(client: &mut FtpFs, path: &Path) -> Option<Result<File, VfsError>> {
     let remote = path.to_str()?;
-    let line = client.stream()?.mlst(Some(remote)).ok()?;
-    let entry = ListParser::parse_mlst(&line).ok()?;
 
-    // `MLST` echoes the path it was asked about, which servers render in
-    // their own way -- absolute, relative, sometimes normalised. The caller
-    // knows which path it asked for, so that is the one that comes back.
-    Some(convert_listed(path.to_path_buf(), &entry))
+    match client.stream()?.mlst(Some(remote)) {
+        Ok(line) => {
+            let entry = ListParser::parse_mlst(&line).ok()?;
+
+            // `MLST` echoes the path it was asked about, which servers render
+            // in their own way -- absolute, relative, sometimes normalised.
+            // The caller knows which path it asked for, so that is the one
+            // that comes back.
+            Some(Ok(convert_listed(path.to_path_buf(), &entry)))
+        }
+        Err(e) if super::remote::reply_says_missing(&e) => {
+            Some(Err(VfsError::NotFound(path.display().to_string())))
+        }
+        Err(e) => {
+            tracing::debug!("MLST {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 /// Stat one path by listing its parent with `LIST -a`.

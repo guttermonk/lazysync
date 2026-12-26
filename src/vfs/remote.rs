@@ -199,18 +199,31 @@ impl RemoteAdapter {
             Client::Ftp {
                 client,
                 mlsd: false,
-            } => super::ftp::stat_via_list_all(client, path),
+            } => super::ftp::stat_via_list_all(client, path).map(Ok),
             Client::Remote(_) => None,
         };
 
-        if let Some(file) = asked {
-            return Ok(file);
+        // **A definite answer either way ends it here.** `Some(Err(..))` means
+        // the server said the path is not there, and falling through to ask
+        // again would not change that -- it would cost a round trip, and over
+        // FTP it costs the session: `remotefs-ftp` stats by listing the
+        // parent, and a `LIST` of a directory that does not exist comes back
+        // refused at completion, which it treats as a control channel out of
+        // sync and answers by marking the connection unusable. Every call
+        // after that fails, whatever it is about.
+        //
+        // That is the whole of a mirror that could not run: the first thing
+        // it does is check for its backup directory, which on the first
+        // mirror has never existed, and asking the second way killed the
+        // connection before a single file moved.
+        match asked {
+            Some(answer) => answer,
+            None => self
+                .client
+                .as_remote()
+                .stat(path)
+                .map_err(|e| translate(e, context)),
         }
-
-        self.client
-            .as_remote()
-            .stat(path)
-            .map_err(|e| translate(e, context))
     }
 }
 
@@ -691,23 +704,37 @@ fn missing_from_reply(error: &RemoteError, context: &str) -> Option<VfsError> {
     let mut source: Option<&(dyn std::error::Error + 'static)> = error.source();
     while let Some(next) = source {
         if let Some(ftp) = next.downcast_ref::<suppaftp::FtpError>() {
-            let suppaftp::FtpError::UnexpectedResponse(response) = ftp else {
-                return None;
-            };
-
-            let unavailable = matches!(
-                response.status,
-                suppaftp::Status::FileUnavailable | suppaftp::Status::RequestFileActionIgnored
-            );
-            let body = String::from_utf8_lossy(&response.body).to_ascii_lowercase();
-
-            return (unavailable && (body.contains("no such file") || body.contains("not found")))
-                .then(|| VfsError::NotFound(context.to_owned()));
+            return reply_says_missing(ftp).then(|| VfsError::NotFound(context.to_owned()));
         }
         source = next.source();
     }
 
     None
+}
+
+/// Whether a server reply says the path is not there.
+///
+/// Both halves have to match. The **status** is one of the two
+/// file-unavailable codes -- 550, which the specification suggests, and 450,
+/// which plenty of servers use instead and which `remotefs-ftp` does not
+/// recognise at all. The **text** has to actually say the path is missing:
+/// 550 is equally how a server refuses one it will not show you, and reading
+/// that as an absence would have the caller try to create it.
+///
+/// Public to the module tree because `ftp::stat_mlst` asks the same question
+/// of a reply it received itself, and the two must not answer it differently.
+pub(super) fn reply_says_missing(error: &suppaftp::FtpError) -> bool {
+    let suppaftp::FtpError::UnexpectedResponse(response) = error else {
+        return false;
+    };
+
+    let unavailable = matches!(
+        response.status,
+        suppaftp::Status::FileUnavailable | suppaftp::Status::RequestFileActionIgnored
+    );
+
+    let body = String::from_utf8_lossy(&response.body).to_ascii_lowercase();
+    unavailable && (body.contains("no such file") || body.contains("not found"))
 }
 
 /// Map a `remotefs` error onto the variants the UI distinguishes.

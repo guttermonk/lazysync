@@ -351,6 +351,44 @@ fn creating_a_remote_directory_works() {
         .expect("creating twice should succeed");
 }
 
+/// **Asking about a path under a directory that does not exist must not kill
+/// the session.**
+///
+/// This is the whole of a mirror that could not run. Its first act is to
+/// check for its backup directory, which on the first mirror has never
+/// existed -- and `remotefs-ftp` stats by listing the *parent*, so the check
+/// became `LIST` of a directory that is not there. The server accepts that
+/// and refuses at completion; `remotefs-ftp` reads the refusal as a control
+/// channel out of sync and marks the connection unusable; every call after it
+/// fails, whatever it is about. One missing directory, a hundred and fifty
+/// rows that never ran, and three reports of a connection that kept dropping.
+///
+/// The answer is to believe the first reply: `MLST` already said the path is
+/// not there, so nothing asks a second time.
+#[test]
+fn a_missing_path_under_a_missing_parent_leaves_the_session_alive() {
+    let server = server!();
+    let mut fs = server.open();
+
+    let absent = server.remote("not-there/either");
+    let error = fs
+        .stat(&absent)
+        .expect_err("the path does not exist, so the stat must fail");
+    assert!(
+        error.is_not_found(),
+        "and it has to fail as missing rather than as a protocol error: {error}"
+    );
+
+    // The part that matters: the session is still usable afterwards.
+    fs.list(&server.remote(""))
+        .expect("the session must survive a question about a path that is not there");
+
+    // And the directory can then be created, which is what the caller wanted
+    // all along.
+    fs.create_dir(&absent).expect("create it");
+    assert!(server.root.join("not-there/either").is_dir());
+}
+
 /// **A session that has died must not turn into a request to create `/`.**
 ///
 /// The walk that finds the missing parents used to ask `is_dir`, which

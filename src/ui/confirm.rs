@@ -734,15 +734,23 @@ fn draw_footer(
         )];
 
         if totals.bytes_out > 0 {
+            // "to send", for the same reason as the deletions below: this is
+            // what the plan would move, not what has moved.
             parts.push(Span::styled(
-                format!(" \u{b7} {} out", format_size(totals.bytes_out)),
+                format!(" \u{b7} {} to send", format_size(totals.bytes_out)),
                 Style::default().fg(palette.dim),
             ));
         }
         if totals.deletes > 0 {
+            // **Future tense.** Nothing in this window has happened: it is
+            // the dry run, and `y` is what makes any of it true. "150
+            // deleted" under a list of files that are all still there reads
+            // as a report of something already done -- which, on the one
+            // section of the window that removes data, is the worst available
+            // misreading.
             parts.push(Span::styled(
                 format!(
-                    " \u{b7} {} deleted ({})",
+                    " \u{b7} {} to delete ({})",
                     totals.deletes,
                     format_size(totals.bytes_deleted)
                 ),
