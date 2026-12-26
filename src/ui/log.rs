@@ -222,6 +222,7 @@ mod tests {
                 },
             ],
             bytes: 5,
+            not_attempted: 0,
         };
         audit::Entry::from_report(Utc::now(), "push", "native", "a", "b", true, &report)
     }

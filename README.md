@@ -332,6 +332,13 @@ cursor, where there is room to finish the sentence.
 Deletions move to `.lazysync-backup/` by default rather than vanishing, and a
 mirror that would empty the destination is refused outright.
 
+**A dropped session stops the run rather than failing every row in it.** If
+the connection dies part way through applying a plan, the rows after it would
+all fail the same way — so the queue stops at the first one, and the screen
+says `the connection dropped — N not attempted; run it again once it is back`
+instead of listing a hundred and fifty identical failures. The rows nobody
+tried are not reported as failures, because nothing was tried.
+
 **A listing that failed is never read as an empty directory.** A destination
 directory lazysync could not list is reported under the plan and its contents
 are not planned at all — because "I could not see what is there" and "there is

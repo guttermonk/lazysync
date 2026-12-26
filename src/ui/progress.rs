@@ -197,6 +197,13 @@ fn draw_log(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area:
                     format!("cancelled after {}", format_size(*partial_bytes)),
                 ),
                 Outcome::Failed { why } => ("!", palette.danger, why.clone()),
+                // The one row that ended the run, and it says so rather than
+                // sitting in a column of `!` that looks like the rest.
+                Outcome::ConnectionLost { why } => (
+                    "\u{26a0}",
+                    palette.danger,
+                    format!("the connection dropped here -- {why}"),
+                ),
             };
 
             Row::new(vec![
@@ -243,7 +250,22 @@ fn draw_footer(
 
     let mut lines = Vec::new();
 
-    if failures > 0 {
+    // A run that stopped says so first, and says it instead of a failure
+    // count. "150 failed" was the report when a session died at the first
+    // `stat` of a mirror: a statement about a hundred and fifty files when
+    // the fact was one dead socket, and one that leaves the reader looking
+    // for a hundred and fifty problems.
+    if report.not_attempted > 0 {
+        lines.push(Line::from(Span::styled(
+            format!(
+                " the connection dropped -- {} not attempted; run it again once it is back",
+                report.not_attempted
+            ),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    } else if failures > 0 {
         lines.push(Line::from(Span::styled(
             format!(" {failures} failed -- see the list above"),
             Style::default()

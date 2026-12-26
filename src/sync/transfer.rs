@@ -203,6 +203,14 @@ pub struct Transfer {
     /// An external tool moving the bytes, if one was chosen. Stepped before
     /// the native queue, and dropped once it exits.
     delegated: Option<super::delegate::Delegated>,
+
+    /// Rows dropped because the session died before they were reached.
+    ///
+    /// Counted rather than recorded one by one: nothing was attempted, so
+    /// there is nothing to say about any of them individually, and a hundred
+    /// and fifty identical lines is how the report that prompted this buried
+    /// its own point. See [`Transfer::abandon_the_rest`].
+    not_attempted: usize,
 }
 
 impl Transfer {
@@ -297,6 +305,7 @@ impl Transfer {
             plan,
             queue,
             active: None,
+            not_attempted: 0,
             report: Report::default(),
             settings,
             total_bytes,
@@ -466,11 +475,17 @@ impl Transfer {
             let (_, _, dest, dest_root) = split(pane, local, local_root, remote, remote_root);
             let target = dest_root.join(&relative);
             if let Err(e) = dest.create_dir(&target) {
+                let outcome = Outcome::from_error(&e, "");
+                let dropped = outcome.ends_the_run();
                 self.report.applied.push(Applied {
                     path: relative,
                     action: Action::CreateDir,
-                    outcome: Outcome::Failed { why: e.to_string() },
+                    outcome,
                 });
+                if dropped {
+                    self.abandon_the_rest();
+                    return true;
+                }
             }
             return false;
         }
@@ -499,27 +514,57 @@ impl Transfer {
         match row.action {
             Action::Delete => {
                 let outcome = super::executor::delete(dest, dest_root, &row, &self.settings.policy);
+                let dropped = outcome.ends_the_run();
                 self.report.applied.push(Applied {
                     path: row.path.clone(),
                     action: row.action,
                     outcome,
                 });
+                if dropped {
+                    self.abandon_the_rest();
+                    return true;
+                }
             }
             Action::Create | Action::Overwrite | Action::Conflict => {
                 if let Err(outcome) =
                     self.begin_file(index, &row, source, source_root, dest, dest_root)
                 {
+                    let dropped = outcome.ends_the_run();
                     self.report.applied.push(Applied {
                         path: row.path.clone(),
                         action: row.action,
                         outcome,
                     });
+                    if dropped {
+                        self.abandon_the_rest();
+                        return true;
+                    }
                 }
             }
             Action::CreateDir | Action::Skip => {}
         }
 
         false
+    }
+
+    /// Stop: the session is gone, so every row left would fail the same way.
+    ///
+    /// **The rows not attempted are not failures**, and recording them as
+    /// such is what produced the report this exists for: a mirror whose FTPS
+    /// session died at the first `stat` ground through a hundred and fifty
+    /// deletions in eight seconds and said `150 failed`, which is a statement
+    /// about a hundred and fifty files when the fact was one dead socket. It
+    /// also buries whichever of them, if any, failed on its own merits.
+    ///
+    /// They are left out of the report entirely rather than marked up: a row
+    /// nobody tried has nothing to say about itself, and the run-level
+    /// message says how many there were. Running again once the connection is
+    /// back is the way to finish them, which is also what makes stopping
+    /// cheap -- nothing is lost that a second run does not redo.
+    fn abandon_the_rest(&mut self) {
+        self.not_attempted = self.queue.len() + self.directories.len();
+        self.directories.clear();
+        self.finish();
     }
 
     /// Drive the external tool. `true` once it has exited and been recorded.
@@ -619,9 +664,9 @@ impl Transfer {
         // Re-stat the source: a protocol that sends a length before the data
         // needs the current size, and a stale one corrupts the transfer rather
         // than merely misreporting it.
-        let current = source.stat(&from).map_err(|e| Outcome::Failed {
-            why: format!("the source is gone: {e}"),
-        })?;
+        let current = source
+            .stat(&from)
+            .map_err(|e| Outcome::from_error(&e, "the source is gone"))?;
 
         // Re-check the destination against the plan. Overwriting on the
         // strength of a snapshot that is no longer true is how a sync destroys
@@ -643,7 +688,7 @@ impl Transfer {
                 // Planned as an overwrite and now absent: writing it is still
                 // the intent.
                 Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(Outcome::Failed { why: e.to_string() }),
+                Err(e) => return Err(Outcome::from_error(&e, "")),
             }
         }
 
@@ -703,15 +748,11 @@ impl Transfer {
 
         let reader = source
             .open_read(&from, resumed_from)
-            .map_err(|e| Outcome::Failed {
-                why: format!("reading: {e}"),
-            })?;
+            .map_err(|e| Outcome::from_error(&e, "reading"))?;
 
         let writer = dest
             .open_write(&partial, &metadata, resumed_from > 0)
-            .map_err(|e| Outcome::Failed {
-                why: format!("writing: {e}"),
-            })?;
+            .map_err(|e| Outcome::from_error(&e, "writing"))?;
 
         if resumed_from > 0 {
             tracing::info!(
@@ -755,7 +796,7 @@ impl Transfer {
             Err(e) => {
                 let path = active.path.clone();
                 let index = active.row_index;
-                self.fail_active(dest, index, &path, format!("reading: {e}"));
+                self.fail_active(dest, index, &path, "reading", &e);
                 return;
             }
         };
@@ -771,7 +812,7 @@ impl Transfer {
         if let Err(e) = std::io::Write::write_all(writer, &buffer[..read]) {
             let path = active.path.clone();
             let index = active.row_index;
-            self.fail_active(dest, index, &path, format!("writing: {e}"));
+            self.fail_active(dest, index, &path, "writing", &e);
             return;
         }
 
@@ -866,7 +907,22 @@ impl Transfer {
     }
 
     /// Abandon the file in flight with an error.
-    fn fail_active(&mut self, dest: &mut dyn Vfs, index: usize, path: &Path, why: String) {
+    /// Record the file in flight as failed, and stop if the session is why.
+    ///
+    /// `error` is the I/O failure as it came off the stream. It is classified
+    /// here rather than stringified at the call site, because a write that
+    /// failed with `BrokenPipe` is not a fact about the file -- it is the
+    /// connection going, and the rows behind it will all say the same.
+    ///
+    /// Returns whether the run is over.
+    fn fail_active(
+        &mut self,
+        dest: &mut dyn Vfs,
+        index: usize,
+        path: &Path,
+        context: &str,
+        error: &std::io::Error,
+    ) -> bool {
         let action = self.plan.rows[index].action;
         if let Some(mut active) = self.active.take() {
             if let Some(writer) = active.dest.take() {
@@ -880,11 +936,28 @@ impl Transfer {
             }
         }
 
+        // Routed through `VfsError::Io` so that one predicate decides what a
+        // dead socket looks like, wherever the error surfaced. Its `Display`
+        // is `{context}: {source}`, which is the message this already wrote.
+        let outcome = Outcome::from_error(
+            &crate::vfs::VfsError::Io {
+                context: context.to_string(),
+                source: std::io::Error::new(error.kind(), error.to_string()),
+            },
+            "",
+        );
+        let dropped = outcome.ends_the_run();
+
         self.report.applied.push(Applied {
             path: path.to_path_buf(),
             action,
-            outcome: Outcome::Failed { why },
+            outcome,
         });
+
+        if dropped {
+            self.abandon_the_rest();
+        }
+        dropped
     }
 
     /// Drop the file in flight because the user cancelled.
@@ -915,6 +988,7 @@ impl Transfer {
     fn finish(&mut self) {
         self.state = State::Finished;
         self.queue.clear();
+        self.report.not_attempted = self.not_attempted;
     }
 
     /// Update the smoothed throughput.
@@ -1457,5 +1531,192 @@ mod tests {
             1_700_000_000,
             "a timestamp lost in a chunked write makes the next sync re-copy the file"
         );
+    }
+}
+
+#[cfg(test)]
+mod dropped_session {
+    use std::path::{Path, PathBuf};
+
+    use super::{
+        super::{
+            executor::Outcome,
+            plan::{self, Plan},
+            safety::DeletePolicy,
+        },
+        Settings, Transfer,
+    };
+    use crate::vfs::{Entry, EntryKind, LocalFs, Vfs, VfsError, WriteMetadata};
+
+    /// A backend whose session has died: every call reports a lost
+    /// connection, which is what a dead FTPS socket does to a queue.
+    struct Dead {
+        asked: usize,
+    }
+
+    impl Dead {
+        fn gone<T>(&mut self, what: &str) -> Result<T, VfsError> {
+            self.asked += 1;
+            Err(VfsError::ConnectionLost {
+                context: what.to_string(),
+                message: "Connection error: Resource temporarily unavailable".into(),
+            })
+        }
+    }
+
+    impl Vfs for Dead {
+        fn scheme(&self) -> &str {
+            "dead"
+        }
+        fn naming(&self) -> crate::vfs::Naming {
+            LocalFs::new().naming()
+        }
+        fn capabilities(&self) -> crate::vfs::Capabilities {
+            LocalFs::new().capabilities()
+        }
+        fn has_session(&self) -> bool {
+            true
+        }
+        fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+            self.gone(&format!("list {}", path.display()))
+        }
+        fn stat(&mut self, path: &Path) -> Result<Entry, VfsError> {
+            self.gone(&format!("stat {}", path.display()))
+        }
+        fn is_dir(&mut self, _path: &Path) -> bool {
+            false
+        }
+        fn create_dir(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.gone(&format!("mkdir {}", path.display()))
+        }
+        fn read_into(
+            &mut self,
+            path: &Path,
+            _dest: &mut (dyn std::io::Write + Send),
+        ) -> Result<u64, VfsError> {
+            self.gone(&format!("read {}", path.display()))
+        }
+        fn open_read(
+            &mut self,
+            path: &Path,
+            _offset: u64,
+        ) -> Result<Box<dyn crate::vfs::ReadHandle>, VfsError> {
+            self.gone(&format!("read {}", path.display()))
+        }
+        fn open_write(
+            &mut self,
+            path: &Path,
+            _metadata: &WriteMetadata,
+            _append: bool,
+        ) -> Result<Box<dyn crate::vfs::WriteHandle>, VfsError> {
+            self.gone(&format!("write {}", path.display()))
+        }
+        fn write_from(
+            &mut self,
+            path: &Path,
+            _metadata: &WriteMetadata,
+            _src: &mut (dyn std::io::Read + Send),
+        ) -> Result<u64, VfsError> {
+            self.gone(&format!("write {}", path.display()))
+        }
+        fn set_times(&mut self, path: &Path, _m: &WriteMetadata) -> Result<(), VfsError> {
+            self.gone(&format!("times {}", path.display()))
+        }
+        fn set_mode(&mut self, path: &Path, _mode: u32) -> Result<(), VfsError> {
+            self.gone(&format!("mode {}", path.display()))
+        }
+        fn remove_file(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.gone(&format!("rm {}", path.display()))
+        }
+        fn remove_dir_all(&mut self, path: &Path) -> Result<(), VfsError> {
+            self.gone(&format!("rm -r {}", path.display()))
+        }
+        fn rename(&mut self, from: &Path, _to: &Path) -> Result<(), VfsError> {
+            self.gone(&format!("mv {}", from.display()))
+        }
+        fn home(&mut self) -> Option<PathBuf> {
+            None
+        }
+        fn root(&self) -> PathBuf {
+            PathBuf::from("/")
+        }
+    }
+
+    fn entry(name: &str) -> Entry {
+        Entry {
+            name: name.into(),
+            kind: EntryKind::File,
+            size: 10,
+            mtime: None,
+            mode: None,
+            symlink_target: None,
+            symlink_to_dir: false,
+        }
+    }
+
+    /// A mirror's worth of deletions against a server that has stopped
+    /// answering.
+    fn deletions(count: usize) -> Plan {
+        let rows = (0..count)
+            .map(|i| {
+                plan::delete_row(
+                    PathBuf::from(format!("gone-{i:03}.jpg")),
+                    &entry(&format!("gone-{i:03}.jpg")),
+                    crate::sync::compare::Method::SizeOnly,
+                    1,
+                )
+            })
+            .collect();
+
+        Plan {
+            rows,
+            ..Plan::default()
+        }
+    }
+
+    /// **The reported run.** 150 deletions, an FTPS session that had already
+    /// died, and a report of `150 failed` produced in eight seconds -- one
+    /// `stat` failure per row, all saying the same thing about the same
+    /// socket.
+    #[test]
+    fn a_dropped_session_ends_the_run_instead_of_failing_every_row() {
+        let mut queue = Transfer::new(deletions(150), Settings::transient(DeletePolicy::Remove));
+
+        let mut local = LocalFs::new();
+        let mut remote = Dead { asked: 0 };
+        let here = PathBuf::from("/tmp");
+
+        let mut steps = 0;
+        while !queue.step(&mut local, &here, &mut remote, &here) {
+            steps += 1;
+            assert!(steps < 1_000, "the queue did not stop");
+        }
+
+        let report = queue.report();
+        assert_eq!(
+            report.failures().count(),
+            1,
+            "one row reached the dead socket, not a hundred and fifty"
+        );
+        assert_eq!(remote.asked, 1, "and the socket was asked once");
+        assert_eq!(report.not_attempted, 149);
+        assert_eq!(report.succeeded(), 0);
+
+        // The one row that got there says what happened, and the summary
+        // tells the reader what to do about it.
+        assert!(matches!(
+            report.applied[0].outcome,
+            Outcome::ConnectionLost { .. }
+        ));
+        assert!(
+            report
+                .stopped_because()
+                .is_some_and(|why| why.contains("Connection error")),
+            "{:?}",
+            report.stopped_because()
+        );
+        let summary = report.summary();
+        assert!(summary.contains("the connection dropped"), "{summary}");
+        assert!(summary.contains("149 not attempted"), "{summary}");
     }
 }

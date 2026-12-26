@@ -56,15 +56,49 @@ pub enum Outcome {
     Failed {
         why: String,
     },
+    /// The session died. Not a fact about this file.
+    ///
+    /// Distinct from [`Self::Failed`] because of what the *caller* must do
+    /// with it: a file that failed is one file, and the queue moves on to the
+    /// next; a connection that has dropped means every row after it fails the
+    /// same way. Reported as 150 failures once, which is a report about 150
+    /// files when the fact was one dead socket -- and which buries whichever
+    /// of them, if any, actually failed on its own merits.
+    ConnectionLost {
+        why: String,
+    },
 }
 
 impl Outcome {
     pub const fn is_failure(&self) -> bool {
-        matches!(self, Self::Failed { .. })
+        matches!(self, Self::Failed { .. } | Self::ConnectionLost { .. })
     }
 
     pub const fn is_skip(&self) -> bool {
         matches!(self, Self::SkippedStale { .. })
+    }
+
+    /// Whether this ends the run rather than one row of it.
+    pub const fn ends_the_run(&self) -> bool {
+        matches!(self, Self::ConnectionLost { .. })
+    }
+
+    /// Classify a backend error into the outcome it deserves.
+    ///
+    /// The one place that decision is made, so a call site cannot stringify
+    /// an error and lose the one property that changes what happens next.
+    pub fn from_error(error: &VfsError, context: &str) -> Self {
+        let why = if context.is_empty() {
+            error.to_string()
+        } else {
+            format!("{context}: {error}")
+        };
+
+        if error.is_connection_lost() {
+            Self::ConnectionLost { why }
+        } else {
+            Self::Failed { why }
+        }
     }
 }
 
@@ -81,6 +115,14 @@ pub struct Applied {
 pub struct Report {
     pub applied: Vec<Applied>,
     pub bytes: u64,
+
+    /// Rows the run never reached, because the session died part way through.
+    ///
+    /// Zero for every ordinary run, including one where files failed: a
+    /// failure is about a file and the queue carries on. This counts what was
+    /// *abandoned*, which is a different thing and belongs in the summary as
+    /// one number rather than as a line each.
+    pub not_attempted: usize,
 }
 
 impl Report {
@@ -97,6 +139,17 @@ impl Report {
             .iter()
             .filter(|a| !a.outcome.is_failure() && !a.outcome.is_skip())
             .count()
+    }
+
+    /// Why the run stopped early, if it did.
+    ///
+    /// The connection, every time: it is the only thing that ends a run
+    /// short, because it is the only failure that is not about one row.
+    pub fn stopped_because(&self) -> Option<&str> {
+        self.applied.iter().find_map(|a| match &a.outcome {
+            Outcome::ConnectionLost { why } => Some(why.as_str()),
+            _ => None,
+        })
     }
 
     /// A one-line summary for the status bar.
@@ -116,6 +169,14 @@ impl Report {
         }
         if failures > 0 {
             parts.push(format!("{failures} failed"));
+        }
+        // Last, because it is the thing to act on: the run is incomplete and
+        // a second one finishes it.
+        if self.not_attempted > 0 {
+            parts.push(format!(
+                "stopped -- the connection dropped, {} not attempted",
+                self.not_attempted
+            ));
         }
         parts.join(", ")
     }
@@ -258,7 +319,10 @@ pub(crate) fn delete(
                 why: "it is already gone".into(),
             }
         }
-        Err(e) => return Outcome::Failed { why: e.to_string() },
+        // The re-check is the first thing a deletion does, so on a session
+        // that has died this is where a whole mirror's worth of rows arrives
+        // -- one `stat` failure each, all saying the same thing.
+        Err(e) => return Outcome::from_error(&e, ""),
     }
 
     match policy {
@@ -267,9 +331,7 @@ pub(crate) fn delete(
 
             if let Some(parent) = backup.parent() {
                 if let Err(e) = dest.create_dir(parent) {
-                    return Outcome::Failed {
-                        why: format!("creating the backup directory: {e}"),
-                    };
+                    return Outcome::from_error(&e, "creating the backup directory");
                 }
             }
 
@@ -278,9 +340,7 @@ pub(crate) fn delete(
                 // Not downgraded to a real delete. The user configured a
                 // backup directory, and silently deleting instead because the
                 // move failed would break exactly the promise it exists for.
-                Err(e) => Outcome::Failed {
-                    why: format!("moving it to the backup directory: {e}"),
-                },
+                Err(e) => Outcome::from_error(&e, "moving it to the backup directory"),
             }
         }
 
@@ -293,7 +353,7 @@ pub(crate) fn delete(
 
             match result {
                 Ok(()) => Outcome::Deleted,
-                Err(e) => Outcome::Failed { why: e.to_string() },
+                Err(e) => Outcome::from_error(&e, ""),
             }
         }
     }

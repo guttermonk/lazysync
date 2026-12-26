@@ -203,6 +203,10 @@ const fn outcome_name(outcome: &Outcome) -> &'static str {
         Outcome::SkippedStale { .. } => "skipped",
         Outcome::Cancelled { .. } => "cancelled",
         Outcome::Failed { .. } => "failed",
+        // Named apart in the log too: a run that stopped is a different
+        // event from a file that failed, and the log is where somebody
+        // goes to find out which of the two they had.
+        Outcome::ConnectionLost { .. } => "connection-lost",
     }
 }
 
@@ -303,6 +307,7 @@ mod tests {
                 },
             ],
             bytes: 11,
+            not_attempted: 0,
         }
     }
 
