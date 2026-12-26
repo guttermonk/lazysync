@@ -351,6 +351,42 @@ fn creating_a_remote_directory_works() {
         .expect("creating twice should succeed");
 }
 
+/// **Creating a directory asks downwards, so no stat ever has a missing
+/// parent.**
+///
+/// The order is the fix, not an implementation detail. Asking from the
+/// deepest path up means the first question is about a path whose parent may
+/// not exist -- and `remotefs-ftp` answers a stat by listing the parent, so
+/// that question is a `LIST` of a directory that is not there. The server
+/// accepts it and refuses at completion; the library reads that as a control
+/// channel out of sync and marks the session unusable for good.
+///
+/// Three missing levels at once, which is what a mirror's backup directory
+/// needs on its first run. The session still being usable afterwards is the
+/// assertion that matters.
+#[test]
+fn creating_several_missing_levels_leaves_the_session_alive() {
+    let server = server!();
+    let mut fs = server.open();
+
+    fs.create_dir(&server.remote(".lazysync-backup/activists/challenges"))
+        .expect("create three levels that do not exist");
+
+    assert!(
+        server
+            .root
+            .join(".lazysync-backup/activists/challenges")
+            .is_dir(),
+        "every level has to exist on the server's disk"
+    );
+
+    // The part the mirror needed: more work afterwards, on the same session.
+    fs.list(&server.remote(".lazysync-backup"))
+        .expect("the session must still be usable");
+    fs.create_dir(&server.remote(".lazysync-backup/activists/other"))
+        .expect("and still able to create more");
+}
+
 /// **Asking about a path under a directory that does not exist must not kill
 /// the session.**
 ///

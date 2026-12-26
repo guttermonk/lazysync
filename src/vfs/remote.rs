@@ -42,6 +42,20 @@ pub struct RemoteAdapter {
     target: Target,
     /// Where `GoHome` goes, and the default starting directory.
     home: Option<PathBuf>,
+
+    /// Directories this session has seen exist, so the walk in
+    /// [`Vfs::create_dir`] does not re-ask about the same ancestors.
+    ///
+    /// That walk goes top-down -- it has to, or it stats paths whose parent
+    /// may be missing, which over FTP kills the session -- and a plan
+    /// creating two hundred directories under one root would otherwise ask
+    /// about that root two hundred times. Only confirmations go in: a path
+    /// seen as a directory, or one just created.
+    ///
+    /// Session-lifetime and best effort. Something removing a directory
+    /// underneath lazysync is a race the next listing shows honestly, and the
+    /// cost of being wrong here is a `MKD` skipped, not a file lost.
+    known_dirs: std::collections::HashSet<PathBuf>,
 }
 
 /// The connected client.
@@ -91,6 +105,7 @@ impl RemoteAdapter {
             protocol,
             target,
             home,
+            known_dirs: std::collections::HashSet::new(),
         }
     }
 
@@ -108,6 +123,7 @@ impl RemoteAdapter {
             protocol: target.protocol,
             target,
             home,
+            known_dirs: std::collections::HashSet::new(),
         }
     }
 
@@ -304,55 +320,68 @@ impl Vfs for RemoteAdapter {
         // its own on top.
         let mode = UnixPex::from(0o755);
 
-        // remotefs creates one level only, so walk the missing ancestors.
+        // remotefs creates one level only, so the missing ancestors are ours
+        // to find -- and **the order they are asked about is the whole
+        // problem.**
         //
-        // **`is_dir` must not be the test here.** It answers a `bool`, so it
-        // reports a connection error and "there is nothing there" with the
-        // same `false` -- and on a session that has died, every ancestor then
-        // looks missing, the walk runs all the way up, and the first thing
-        // lazysync tries to create is `/`. That is what a mirror against a
-        // dead FTPS session did: `creating /: connection error`, which names
-        // neither the directory it wanted nor the thing that was actually
-        // wrong.
+        // Asking from the deepest path upwards means the first question is
+        // about a path whose parent may not exist, and over FTP that question
+        // is fatal: `remotefs-ftp` answers a stat by listing the *parent*,
+        // and a `LIST` of a directory that is not there is accepted by the
+        // server and refused at completion, which it reads as a control
+        // channel out of sync. It then marks the whole session unusable and
+        // every later call fails, whatever it is about. A mirror's first act
+        // is to check for its backup directory, which on the first mirror has
+        // never existed -- so the first thing it ever did was kill its own
+        // connection.
         //
-        // So the walk asks for the stat itself and keeps the three answers
-        // apart: it is there (stop), it is not there (create it), or the
-        // question could not be answered (give up and say why).
-        let mut missing = Vec::new();
-        let mut current = Some(path);
-        while let Some(dir) = current {
-            match self.stat_file(dir, &format!("checking {}", dir.display())) {
-                Ok(file) if matches!(file.metadata.file_type, FileType::Directory) => break,
-                // Something is there and it is not a directory. Creating
-                // under it cannot work, and the server's own error is the
-                // better message than one invented here.
-                Ok(_) => break,
-                Err(e) if e.is_not_found() => {}
-                Err(e) => return Err(e),
+        // Downwards, every stat is of a path whose parent exists, because the
+        // walk has just confirmed it. The root is the base case: it is there
+        // by definition, and `MKD /` is a request no server should be sent.
+        //
+        // The cost is a round trip per component rather than per *missing*
+        // component, paid only when creating a directory. The saving was a
+        // round trip or two; the price was the session.
+        let mut here = PathBuf::from("/");
+        let mut creating = false;
+
+        for part in path.components().skip(1) {
+            here.push(part.as_os_str());
+
+            // Once something has been created, everything below it is new
+            // too -- no point asking about a directory this loop made a
+            // moment ago. Nor about one an earlier call already confirmed:
+            // a plan creating two hundred directories under one root would
+            // otherwise ask about that root two hundred times.
+            if !creating && self.known_dirs.contains(&here) {
+                continue;
             }
 
-            missing.push(dir.to_path_buf());
-
-            // The root is never missing. Reaching it means the walk ran out
-            // of ancestors without finding one that exists, which no healthy
-            // tree does -- and `MKD /` is a request no server should be sent.
-            current = match dir.parent() {
-                Some(parent) if parent != dir => Some(parent),
-                _ => {
-                    missing.pop();
-                    None
+            if !creating {
+                match self.stat_file(&here, &format!("checking {}", here.display())) {
+                    Ok(file) if matches!(file.metadata.file_type, FileType::Directory) => {
+                        self.known_dirs.insert(here.clone());
+                        continue;
+                    }
+                    // Something is there and it is not a directory. Creating
+                    // under it cannot work, and the server's own refusal is a
+                    // better message than one invented here.
+                    Ok(_) => {}
+                    Err(e) if e.is_not_found() => creating = true,
+                    Err(e) => return Err(e),
                 }
-            };
-        }
+            }
 
-        for dir in missing.iter().rev() {
-            match self.client.as_remote().create_dir(dir, Some(mode)) {
+            match self.client.as_remote().create_dir(&here, Some(mode)) {
                 Ok(()) => {}
                 // Not an error: two panes following each other can both ask
                 // for the same path, and a race between them is harmless.
                 Err(e) if matches!(e.kind(), RemoteErrorType::AlreadyExists) => {}
-                Err(e) => return Err(translate(e, &format!("creating {}", dir.display()))),
+                Err(e) => return Err(translate(e, &format!("creating {}", here.display()))),
             }
+
+            // Either way it is there now.
+            self.known_dirs.insert(here.clone());
         }
 
         Ok(())
