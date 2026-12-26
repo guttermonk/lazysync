@@ -672,6 +672,44 @@ pub fn convert(file: &File) -> Entry {
     }
 }
 
+/// A refusal that means "there is nothing there", whatever code it used.
+///
+/// Walks the error's source chain for the `FtpError` underneath, the way
+/// `remotefs-ftp` does internally, and reads the reply. The match needs both
+/// halves:
+///
+/// - **the status**, one of the two file-unavailable codes (450, 550) --
+///   anything else is not about a path existing;
+/// - **the text**, which has to actually say the path is not there. 550 is
+///   also what a server answers for "permission denied", and reporting that
+///   as a missing file would have the caller cheerfully try to create it.
+///
+/// Returns `None` for everything else, so the ordinary mapping runs.
+fn missing_from_reply(error: &RemoteError, context: &str) -> Option<VfsError> {
+    use std::error::Error as _;
+
+    let mut source: Option<&(dyn std::error::Error + 'static)> = error.source();
+    while let Some(next) = source {
+        if let Some(ftp) = next.downcast_ref::<suppaftp::FtpError>() {
+            let suppaftp::FtpError::UnexpectedResponse(response) = ftp else {
+                return None;
+            };
+
+            let unavailable = matches!(
+                response.status,
+                suppaftp::Status::FileUnavailable | suppaftp::Status::RequestFileActionIgnored
+            );
+            let body = String::from_utf8_lossy(&response.body).to_ascii_lowercase();
+
+            return (unavailable && (body.contains("no such file") || body.contains("not found")))
+                .then(|| VfsError::NotFound(context.to_owned()));
+        }
+        source = next.source();
+    }
+
+    None
+}
+
 /// Map a `remotefs` error onto the variants the UI distinguishes.
 /// The reason an authentication was refused, without saying so twice.
 ///
@@ -701,6 +739,25 @@ fn auth_reason(error: &RemoteError) -> String {
 }
 
 pub fn translate(error: RemoteError, context: &str) -> VfsError {
+    // Before the kind, because the kind is wrong for this one.
+    //
+    // **A server that says 450 for a missing path.** `remotefs-ftp` treats
+    // only 550 as "file unavailable" and probes to disambiguate it; a 450
+    // falls through as a generic protocol error, and a protocol error is not
+    // a not-found. So asking about a directory that simply does not exist --
+    // `.lazysync-backup`, on the first mirror that ever needed one -- came
+    // back as a failure rather than as "create it", and the mirror stopped
+    // on its first row.
+    //
+    // 450 is "file action not taken; file unavailable" and is nominally
+    // transient, which is why neither code alone is enough to go on. The
+    // server's own words are: `450 /www/sandbox/.lazysync-backup: No such
+    // file or directory`. Code *and* message, so `550 Permission denied`
+    // stays the permission error it is.
+    if let Some(missing) = missing_from_reply(&error, context) {
+        return missing;
+    }
+
     match error.kind() {
         // `StatFailed` joins the not-found cases on purpose: a server
         // answering a stat for a path that is not there is the usual way
@@ -880,6 +937,79 @@ mod tests {
             }
             other => panic!("expected a ConnectionLost error carrying the cause, got {other:?}"),
         }
+    }
+
+    /// Build the error `remotefs-ftp` produces from a server reply.
+    fn reply(status: suppaftp::Status, body: &str) -> RemoteError {
+        RemoteError::with_source(
+            RemoteErrorType::ProtocolError,
+            suppaftp::FtpError::UnexpectedResponse(suppaftp::types::Response {
+                status,
+                body: body.as_bytes().to_vec(),
+            }),
+        )
+    }
+
+    /// **The reply that stopped a mirror on its first row.**
+    ///
+    /// The server answers a path that is not there with 450 rather than 550,
+    /// and `remotefs-ftp` only disambiguates 550 -- so "the backup directory
+    /// does not exist yet", which is the ordinary state of the first mirror
+    /// that ever needed one, arrived as a protocol error. The caller's next
+    /// move was to report the row failed rather than to create the
+    /// directory.
+    #[test]
+    fn a_450_saying_no_such_file_is_a_missing_path() {
+        let error = reply(
+            suppaftp::Status::RequestFileActionIgnored,
+            "450 /www/sandbox/.lazysync-backup: No such file or directory",
+        );
+
+        let translated = translate(error, "checking /www/sandbox/.lazysync-backup");
+        assert!(
+            translated.is_not_found(),
+            "a server saying the path is not there means the path is not there: {translated}"
+        );
+    }
+
+    /// The same for the code the specification actually suggests, which some
+    /// servers do use.
+    #[test]
+    fn a_550_saying_no_such_file_is_a_missing_path() {
+        let error = reply(
+            suppaftp::Status::FileUnavailable,
+            "550 /srv/www/nope: No such file or directory",
+        );
+
+        assert!(translate(error, "checking /srv/www/nope").is_not_found());
+    }
+
+    /// **But 550 is also how a server refuses one it will not show you**, and
+    /// reporting that as missing would have the caller try to create it --
+    /// over a directory that is there and is not theirs.
+    #[test]
+    fn a_550_refusing_permission_is_not_a_missing_path() {
+        let error = reply(
+            suppaftp::Status::FileUnavailable,
+            "550 /srv/www/private: Permission denied",
+        );
+
+        let translated = translate(error, "checking /srv/www/private");
+        assert!(
+            !translated.is_not_found(),
+            "a refusal is not an absence: {translated}"
+        );
+    }
+
+    /// And a reply about something other than a path is left alone.
+    #[test]
+    fn an_unrelated_refusal_keeps_its_own_meaning() {
+        let error = reply(
+            suppaftp::Status::NotAvailable,
+            "421 Too many connections from this IP",
+        );
+
+        assert!(!translate(error, "listing /srv/www").is_not_found());
     }
 
     /// What a rejected login actually looked like on screen:

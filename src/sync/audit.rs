@@ -110,7 +110,15 @@ impl Entry {
                     _ => None,
                 },
                 detail: match &applied.outcome {
-                    Outcome::Failed { why } | Outcome::SkippedStale { why } => Some(why.clone()),
+                    // The connection's reason belongs here most of all: it is
+                    // the one that explains the whole run rather than one row,
+                    // and the log is where it is read afterwards. It was being
+                    // dropped, which left an entry saying `connection-lost`
+                    // with nothing to say what the server had actually
+                    // answered.
+                    Outcome::Failed { why }
+                    | Outcome::ConnectionLost { why }
+                    | Outcome::SkippedStale { why } => Some(why.clone()),
                     Outcome::MovedToBackup { to } => Some(to.display().to_string()),
                     _ => None,
                 },
