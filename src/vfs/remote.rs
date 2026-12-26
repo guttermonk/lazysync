@@ -292,14 +292,44 @@ impl Vfs for RemoteAdapter {
         let mode = UnixPex::from(0o755);
 
         // remotefs creates one level only, so walk the missing ancestors.
+        //
+        // **`is_dir` must not be the test here.** It answers a `bool`, so it
+        // reports a connection error and "there is nothing there" with the
+        // same `false` -- and on a session that has died, every ancestor then
+        // looks missing, the walk runs all the way up, and the first thing
+        // lazysync tries to create is `/`. That is what a mirror against a
+        // dead FTPS session did: `creating /: connection error`, which names
+        // neither the directory it wanted nor the thing that was actually
+        // wrong.
+        //
+        // So the walk asks for the stat itself and keeps the three answers
+        // apart: it is there (stop), it is not there (create it), or the
+        // question could not be answered (give up and say why).
         let mut missing = Vec::new();
         let mut current = Some(path);
         while let Some(dir) = current {
-            if self.is_dir(dir) {
-                break;
+            match self.stat_file(dir, &format!("checking {}", dir.display())) {
+                Ok(file) if matches!(file.metadata.file_type, FileType::Directory) => break,
+                // Something is there and it is not a directory. Creating
+                // under it cannot work, and the server's own error is the
+                // better message than one invented here.
+                Ok(_) => break,
+                Err(e) if e.is_not_found() => {}
+                Err(e) => return Err(e),
             }
+
             missing.push(dir.to_path_buf());
-            current = dir.parent();
+
+            // The root is never missing. Reaching it means the walk ran out
+            // of ancestors without finding one that exists, which no healthy
+            // tree does -- and `MKD /` is a request no server should be sent.
+            current = match dir.parent() {
+                Some(parent) if parent != dir => Some(parent),
+                _ => {
+                    missing.pop();
+                    None
+                }
+            };
         }
 
         for dir in missing.iter().rev() {

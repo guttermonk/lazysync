@@ -148,6 +148,21 @@ impl Server {
         ftp::open(&self.target(), Some(&self.secret()), timeout()).expect("open an FTP session")
     }
 
+    /// Take the server away, leaving any open session dead.
+    ///
+    /// The same teardown `Drop` runs, early and on purpose: a client holding
+    /// a session that has stopped answering is a state worth testing against
+    /// rather than only meeting in a bug report. Dropping twice is harmless
+    /// -- the script is idempotent and the directory removal is best effort.
+    fn stop(&self) {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ftpd.sh");
+        let _ = Command::new("bash")
+            .arg(script)
+            .arg("stop")
+            .arg(&self.work)
+            .status();
+    }
+
     /// A session against the pre-RFC-3659 server, or `None` to skip.
     fn open_legacy(&self) -> Option<lazysync::vfs::RemoteAdapter> {
         let Some(port) = self.legacy_port else {
@@ -334,6 +349,43 @@ fn creating_a_remote_directory_works() {
     // ask for the same path.
     fs.create_dir(&server.remote("made/by/lazysync"))
         .expect("creating twice should succeed");
+}
+
+/// **A session that has died must not turn into a request to create `/`.**
+///
+/// The walk that finds the missing parents used to ask `is_dir`, which
+/// answers a `bool` -- so a connection error and "there is nothing there"
+/// arrived as the same `false`. On a dead session every ancestor then looked
+/// missing, the walk ran to the top, and the first thing lazysync tried to
+/// create was the filesystem root. What the user saw, applying a mirror whose
+/// FTPS session had gone while the plan was on screen, was
+/// `creating /: connection error`: a message naming neither the directory it
+/// wanted nor the thing that was wrong.
+#[test]
+fn creating_a_directory_on_a_dead_session_names_the_directory_not_the_root() {
+    let server = server!();
+    let mut fs = server.open();
+
+    // Prove the session worked before it is taken away, so a failure here
+    // cannot be mistaken for the fixture never having connected.
+    fs.list(&server.remote("")).expect("the session works");
+
+    server.stop();
+
+    let wanted = server.remote("made/by/lazysync");
+    let error = fs
+        .create_dir(&wanted)
+        .expect_err("a dead session cannot create anything");
+
+    let message = error.to_string();
+    assert!(
+        !message.contains("creating /:"),
+        "it must not have walked up to the root: {message}"
+    );
+    assert!(
+        error.is_connection_lost(),
+        "and it has to be reported as the connection going, not as a missing path: {message}"
+    );
 }
 
 /// Wrong credentials have to surface as an authentication failure, because

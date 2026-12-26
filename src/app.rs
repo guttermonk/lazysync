@@ -2969,6 +2969,20 @@ impl App {
     fn apply_plan(&mut self) {
         let Some(plan) = self.plan.take() else { return };
 
+        // **Check the session is still there before writing anything.**
+        //
+        // A plan is read by a human, and reading takes as long as it takes --
+        // minutes, for a plan with a hundred and fifty deletions in it. The
+        // walk that built it may have run for minutes more. A server is free
+        // to drop an idle control connection in that window, and the first
+        // this used to be noticed was the first row of the run failing, by
+        // which point the answer on screen was a failure rather than a sync.
+        //
+        // One round trip, against a transfer: free. And it is the moment
+        // where reopening is harmless -- nothing has been written yet, so a
+        // reconnect here costs nothing and loses nothing.
+        self.refresh_sessions();
+
         let settings = TransferSettings::from_config(&self.config);
         let endpoints = self.external_endpoints();
         let preference = self.active_executor();
@@ -3891,6 +3905,32 @@ impl App {
                 self.handle_lost_connection(index, &e.to_string());
             }
         }
+    }
+
+    /// Make sure every session-backed pane still has a live one.
+    ///
+    /// Pings each, and reconnects the ones that do not answer. Shares the
+    /// keepalive's machinery deliberately: there is one idea of what "the
+    /// connection is gone" means and one way of putting it back, and a second
+    /// one here would drift from it.
+    ///
+    /// The ping's own cost is why this is not done on every keystroke -- it
+    /// is a round trip -- and why it is done here, where the alternative is
+    /// discovering the answer half way through writing files.
+    fn refresh_sessions(&mut self) {
+        for index in 0..self.panes.len() {
+            if !self.panes[index].vfs.has_session() {
+                continue;
+            }
+
+            let path = self.panes[index].path().to_path_buf();
+            if let Err(e) = self.panes[index].vfs.keepalive(&path) {
+                tracing::info!("pane {index} is not answering before a transfer: {e}");
+                self.handle_lost_connection(index, &e.to_string());
+            }
+        }
+
+        self.keepalive_at = Some(Instant::now());
     }
 
     /// The session is gone: put it back, or say so.
