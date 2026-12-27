@@ -511,6 +511,15 @@ pub struct Planning {
     /// Where the walk has got to, and the flag that stops it.
     counts: Arc<progress::Counts>,
     since: Instant,
+    /// When the stop key was pressed, if it has been.
+    ///
+    /// **A stop has to finish in a bounded time**, and the walk cannot
+    /// promise that: it checks the flag between listings, so a walk inside
+    /// one that will not return never sees it at all. Reported as exactly
+    /// that -- the key pressed, a hundred seconds waited, nothing. So the
+    /// press is timed, and once the grace period is up lazysync stops waiting
+    /// for the walk to agree. See [`App::GIVE_UP_AFTER`].
+    stop_asked: Option<Instant>,
     /// What the status line calls it: `planning push`.
     label: String,
     /// What to do with the plan when it lands.
@@ -2062,6 +2071,7 @@ impl App {
             answer: receiver,
             counts,
             since: Instant::now(),
+            stop_asked: None,
             label,
             next,
         });
@@ -2121,17 +2131,31 @@ impl App {
     /// That costs a reconnect, which is why it is the second press and not
     /// the first.
     pub fn stop_planning(&mut self) {
-        let Some(planning) = &self.planning else {
+        let Some(planning) = &mut self.planning else {
             return;
         };
 
+        // Pressed twice: do not wait out the rest of the grace period.
         if planning.counts.stopping() {
             self.abandon_planning();
             return;
         }
 
         planning.counts.stop();
+        planning.stop_asked = Some(Instant::now());
     }
+
+    /// How long a stop waits for the walk to agree before giving up on it.
+    ///
+    /// The walk checks the flag before each listing, so a healthy one stops
+    /// within a directory -- which on this server is a second or two, and on
+    /// a fast one is instant. A walk inside a listing that will not return
+    /// never checks it at all, and *that* is the case this bounds: the key
+    /// was pressed, a hundred seconds went by, and nothing happened.
+    ///
+    /// Five seconds is long enough not to abandon a walk that was simply
+    /// mid-directory, and short enough that a stop feels like one.
+    const GIVE_UP_AFTER: Duration = Duration::from_secs(5);
 
     /// Stop waiting for a walk that will not come back.
     fn abandon_planning(&mut self) {
@@ -2201,7 +2225,20 @@ impl App {
             // Named as waiting rather than as stopping, because that is what
             // it is doing: the walk starts no new listing, and the one it is
             // inside ends when the server answers or the socket gives up.
-            format!("stopping the {} -- waiting for the server", planning.label)
+            //
+            // **With a number on it**, because an unbounded "waiting" is what
+            // a stop key that appears not to work looks like. The wait is
+            // bounded now -- see `GIVE_UP_AFTER` -- so the line counts it
+            // down rather than asking for patience of unknown length.
+            let left = planning.stop_asked.map_or(Self::GIVE_UP_AFTER, |asked| {
+                Self::GIVE_UP_AFTER.saturating_sub(asked.elapsed())
+            });
+
+            format!(
+                "stopping the {} -- waiting for the server, giving up in {}s",
+                planning.label,
+                left.as_secs() + u64::from(left.subsec_millis() > 0)
+            )
         } else {
             format!("{}...", planning.label)
         };
@@ -2239,6 +2276,19 @@ impl App {
         let Some(planning) = &mut self.planning else {
             return true;
         };
+
+        // A stop that the walk has not acted on within the grace period is
+        // one it is never going to act on: it is inside a listing, and
+        // nothing short of that socket's own timeout ends it. Waiting longer
+        // only makes the key look broken -- which is how it was reported,
+        // with a hundred seconds of waiting after the press.
+        if planning
+            .stop_asked
+            .is_some_and(|asked| asked.elapsed() >= Self::GIVE_UP_AFTER)
+        {
+            self.abandon_planning();
+            return true;
+        }
 
         match planning.answer.try_recv() {
             Ok((lent, plan)) => {

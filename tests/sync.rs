@@ -42,14 +42,19 @@ struct Session {
     inner: LocalFs,
     open: Arc<AtomicBool>,
     listed: Arc<AtomicUsize>,
+    /// Incremented on entry, before the wait: it says the walk is *inside*
+    /// a listing, which is the state a stop cannot interrupt and the one
+    /// worth testing against.
+    entered: Arc<AtomicUsize>,
 }
 
 impl Session {
-    fn new(open: Arc<AtomicBool>, listed: Arc<AtomicUsize>) -> Self {
+    fn new(open: Arc<AtomicBool>, listed: Arc<AtomicUsize>, entered: Arc<AtomicUsize>) -> Self {
         Self {
             inner: LocalFs::new(),
             open,
             listed,
+            entered,
         }
     }
 }
@@ -60,6 +65,7 @@ impl Vfs for Session {
     }
 
     fn list(&mut self, path: &Path) -> Result<Vec<Entry>, VfsError> {
+        self.entered.fetch_add(1, Ordering::Relaxed);
         // The stand-in for a server that has not answered yet.
         while !self.open.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(1));
@@ -716,10 +722,35 @@ fn sl_plans_a_pull_in_the_other_direction() {
 /// Returns the gate -- store `true` to let listings through -- and the count
 /// of listings that have actually happened.
 fn with_held_session(h: &mut Harness) -> (Arc<AtomicBool>, Arc<AtomicUsize>) {
+    let (open, listed, _) = with_held_session_watched(h);
+    (open, listed)
+}
+
+/// The same, plus a count of listings *entered* -- which is how a test waits
+/// for the walk to be inside one rather than merely started.
+fn with_held_session_watched(
+    h: &mut Harness,
+) -> (Arc<AtomicBool>, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let open = Arc::new(AtomicBool::new(false));
     let listed = Arc::new(AtomicUsize::new(0));
-    h.app.panes[1].vfs = Box::new(Session::new(Arc::clone(&open), Arc::clone(&listed)));
-    (open, listed)
+    let entered = Arc::new(AtomicUsize::new(0));
+    h.app.panes[1].vfs = Box::new(Session::new(
+        Arc::clone(&open),
+        Arc::clone(&listed),
+        Arc::clone(&entered),
+    ));
+    (open, listed, entered)
+}
+
+/// Wait until the walk is inside a listing it cannot come out of.
+fn until_inside_a_listing(entered: &AtomicUsize) {
+    for _ in 0..1_000 {
+        if entered.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("the walk never reached the held listing");
 }
 
 /// Pump the way the main loop does, until the walk lands.
@@ -853,6 +884,67 @@ fn pressing_stop_says_so_even_when_the_walk_cannot_stop_yet() {
     open.store(true, Ordering::Relaxed);
     pump(&mut h);
     assert!(h.app.status.contains("cancelled"), "{}", h.app.status);
+}
+
+/// **One press has to be enough**, even against a walk that never notices.
+///
+/// Reported from a plan four minutes in: `ctrl+c`, then a hundred seconds of
+/// waiting, and nothing. The press was received and the flag was set -- but
+/// the walk only reads it between listings, and a walk inside one that will
+/// not return never reads it at all. A stop that depends on the thing being
+/// stopped agreeing to it is not a stop.
+///
+/// So the wait is bounded: once the grace period is up, lazysync stops
+/// waiting for the walk whether or not it ever agreed.
+#[test]
+fn a_stop_the_walk_never_notices_still_finishes() {
+    let mut h = Harness::new(Config::default());
+    write(&h.left().join("index.html"), "new", 2_000_000);
+    h.refresh();
+
+    // Held open for the whole test: this walk is inside a listing and is not
+    // coming out of it, which is the case the grace period exists for.
+    let (open, _, entered) = with_held_session_watched(&mut h);
+
+    h.press("sp");
+    assert!(h.app.planning_in_flight());
+
+    // Pressed while it is *inside* the listing. Pressed before that, the
+    // walk sees the flag at its next check and stops the ordinary way --
+    // which is not the case this is about.
+    until_inside_a_listing(&entered);
+    h.app.stop_planning();
+
+    // The line says the wait is bounded rather than asking for patience of
+    // unknown length.
+    let note = h.app.planning_status().expect("still running");
+    assert!(note.contains("giving up in"), "{note}");
+
+    // Pumped the way the loop does. No second press, no help from the walk.
+    for _ in 0..1_200 {
+        if h.app.collect_plan() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        !h.app.planning_in_flight(),
+        "the stop has to finish on its own: {}",
+        h.app.status
+    );
+    assert_eq!(h.app.screen, Screen::Browser);
+    assert!(h.app.plan.is_none());
+    assert!(
+        h.app.status.contains("stopped waiting"),
+        "and it has to be the giving-up path, not the walk agreeing: {}",
+        h.app.status
+    );
+
+    // The orphaned walk is released afterwards and disturbs nothing.
+    open.store(true, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(h.app.collect_plan());
 }
 
 /// And a second press gives up on the walk rather than on the application.

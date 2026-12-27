@@ -179,14 +179,15 @@ and `q` keeps working however slow or silent the server is; the status line
 counts directories as they land and names the key that stops it. A stopped
 scan opens no window, because half a tree is not a plan you could review.
 
-**Stopping is two presses, and the line says which one you are on.** The
-first stops the walk beginning any further directory — instant between
-listings. It cannot interrupt a listing already in flight: that is a blocking
-read on a socket, and only the server answering or the stall timeout ends it,
-so the line changes to `stopping … waiting for the server` rather than
-claiming to have stopped. The second press gives up on the walk altogether:
-it is let go, its sessions close when it finally returns, and the panes get
-fresh ones. That costs a reconnect, which is why it is the second press.
+**Stopping takes one press and finishes within five seconds.** The press
+stops the walk beginning any further directory, which between listings is
+instant. It cannot interrupt a listing already in flight — that is a blocking
+read on a socket, and only the server answering or the stall timeout ends it —
+so the line changes to `stopping … giving up in 4s` and counts down. When it
+reaches zero lazysync stops waiting for the walk whether or not it ever
+agreed: the walk is let go, its sessions close when it finally returns, and
+the panes get fresh ones. Pressing again skips the countdown. A stop that
+depends on the thing being stopped agreeing to it is not a stop.
 
 Against two local directories the walk is inline — `read_dir` cannot block on
 a network, and a thread to save nothing is a worse trade than the frame of
