@@ -33,12 +33,20 @@ use crate::{
 pub fn draw(frame: &mut Frame<'_>, app: &App, transfer: &Transfer, area: Rect) {
     let palette = &app.palette;
 
+    // **The per-file gauge goes away when the run is over.** It describes the
+    // file being copied *now*, and once nothing is being copied it has
+    // nothing to describe: what it showed on a finished screen was an empty
+    // bar titled `(between files)`, which reads as a thing still waiting to
+    // happen under a header that says `done`. The rows it was covering are
+    // the report, and they get the space.
+    let finished = matches!(transfer.state(), State::Finished);
+
     let [header, bars, log, footer] = Layout::vertical([
         Constraint::Length(2),
         // 3 for the bordered per-file gauge plus 1 for the plan bar. A
         // two-row gauge puts its label on the second line and reads as a
         // rendering bug.
-        Constraint::Length(4),
+        Constraint::Length(if finished { 1 } else { 4 }),
         Constraint::Min(3),
         Constraint::Length(2),
     ])
@@ -129,6 +137,15 @@ fn rate_and_eta(transfer: &Transfer) -> String {
 }
 
 fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area: Rect) {
+    // A finished run gets one row, and it belongs to the plan bar. See
+    // `draw`: there is no file in flight to describe any more, and an empty
+    // gauge under a header reading `done` is a question rather than an
+    // answer.
+    if matches!(transfer.state(), State::Finished) {
+        draw_plan_bar(frame, transfer, palette, area);
+        return;
+    }
+
     let [current_area, total_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
 
@@ -179,7 +196,11 @@ fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area
         current_area,
     );
 
-    // The whole plan.
+    draw_plan_bar(frame, transfer, palette, total_area);
+}
+
+/// The whole plan, in one row.
+fn draw_plan_bar(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area: Rect) {
     frame.render_widget(
         Gauge::default()
             .gauge_style(Style::default().fg(match transfer.state() {
@@ -188,7 +209,7 @@ fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area
             }))
             .ratio(transfer.fraction())
             .label(format!("{:.0}% of the plan", transfer.fraction() * 100.0)),
-        total_area,
+        area,
     );
 }
 
@@ -360,6 +381,53 @@ mod tests {
         assert!(
             transfer.eta().is_none(),
             "a finished transfer has no time remaining"
+        );
+    }
+
+    /// The whole screen, as text.
+    fn render(transfer: &Transfer, width: u16, height: u16) -> String {
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().to_path_buf();
+        let app =
+            crate::app::App::new(crate::config::Config::default(), here.clone(), here).unwrap();
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &app, transfer, frame.area()))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// **A finished run has no file in flight, so it does not draw a bar for
+    /// one.**
+    ///
+    /// Reported from a push that had just succeeded: an empty gauge titled
+    /// `(between files)` sitting under a header that said `done`, which reads
+    /// as something still waiting to happen. It describes the file being
+    /// copied *now*, and once nothing is being copied there is nothing for it
+    /// to say.
+    #[test]
+    fn a_finished_run_draws_no_per_file_bar() {
+        let drawn = render(&empty_transfer(), 80, 14);
+
+        assert!(
+            !drawn.contains("between files"),
+            "a finished run must not advertise a file it is between:\n{drawn}"
+        );
+        assert!(
+            drawn.contains("100% of the plan"),
+            "the plan bar is the one that stays:\n{drawn}"
         );
     }
 }
