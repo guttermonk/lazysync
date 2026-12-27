@@ -33,20 +33,19 @@ use crate::{
 pub fn draw(frame: &mut Frame<'_>, app: &App, transfer: &Transfer, area: Rect) {
     let palette = &app.palette;
 
-    // **The per-file gauge goes away when the run is over.** It describes the
-    // file being copied *now*, and once nothing is being copied it has
-    // nothing to describe: what it showed on a finished screen was an empty
-    // bar titled `(between files)`, which reads as a thing still waiting to
-    // happen under a header that says `done`. The rows it was covering are
-    // the report, and they get the space.
-    let finished = matches!(transfer.state(), State::Finished);
-
     let [header, bars, log, footer] = Layout::vertical([
         Constraint::Length(2),
         // 3 for the bordered per-file gauge plus 1 for the plan bar. A
         // two-row gauge puts its label on the second line and reads as a
         // rendering bug.
-        Constraint::Length(if finished { 1 } else { 4 }),
+        //
+        // **Fixed, including when the run ends.** The gauge was briefly
+        // removed on a finished run, on the grounds that it had nothing left
+        // to describe -- which was true and made the screen worse: a short
+        // transfer became a box that flickered into existence and vanished,
+        // and the rows below it jumped up to fill the hole. A panel that
+        // moves is harder to read than a panel that says it is done.
+        Constraint::Length(4),
         Constraint::Min(3),
         Constraint::Length(2),
     ])
@@ -137,29 +136,28 @@ fn rate_and_eta(transfer: &Transfer) -> String {
 }
 
 fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area: Rect) {
-    // A finished run gets one row, and it belongs to the plan bar. See
-    // `draw`: there is no file in flight to describe any more, and an empty
-    // gauge under a header reading `done` is a question rather than an
-    // answer.
-    if matches!(transfer.state(), State::Finished) {
-        draw_plan_bar(frame, transfer, palette, area);
-        return;
-    }
-
     let [current_area, total_area] =
         Layout::vertical([Constraint::Length(3), Constraint::Length(1)]).areas(area);
 
-    // The file in flight -- or, where there is no such thing, the last row
-    // that finished. A deletion has no bytes to show a bar for and nothing in
-    // flight to name, so a mirror removing a hundred and fifty files sat on
-    // `(between files)` and an empty bar for its whole run: a screen with no
-    // evidence on it that anything was happening at all.
+    // The file in flight -- or, where there is no such thing, what the panel
+    // last had to say. Three states, and the one it used to have for all of
+    // them was `(between files)`:
+    //
+    // - **A deletion** has no bytes to show a bar for and nothing in flight
+    //   to name, so a mirror removing a hundred and fifty files showed that
+    //   placeholder for its whole run: a screen with no evidence on it that
+    //   anything was happening. It names the last row instead.
+    // - **A finished run** is not between anything. It says so.
+    // - **Genuinely between two files**, which is what the words were for and
+    //   is a flicker on any ordinary transfer.
     let current = transfer.current();
-    let room = (area.width as usize).saturating_sub(20);
+    let finished = matches!(transfer.state(), State::Finished);
+    let room = (area.width as usize).saturating_sub(24);
 
-    let title = match (&current, transfer.last_done()) {
-        (Some(c), _) => format!(" {} ", shorten_path(&c.path.display().to_string(), room)),
-        (None, Some((action, path))) => format!(
+    let title = match (&current, finished, transfer.last_done()) {
+        (Some(c), _, _) => format!(" {} ", shorten_path(&c.path.display().to_string(), room)),
+        (None, true, _) => " (done) ".to_string(),
+        (None, false, Some((action, path))) => format!(
             " {} {} ",
             match action {
                 PlanAction::Delete => "deleted",
@@ -168,14 +166,29 @@ fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area
             },
             shorten_path(&path.display().to_string(), room)
         ),
-        (None, None) => " (between files) ".to_string(),
+        (None, false, None) => " (between files) ".to_string(),
     };
+
+    // **What the box is**, said in the corner where it costs nothing. The
+    // question it was asked -- "what is this bar?" -- is a fair one about a
+    // panel whose title is a filename and whose contents are a percentage of
+    // something the screen never names.
+    let what = Line::from(Span::styled(
+        " per-file progress ",
+        Style::default().fg(palette.dim),
+    ))
+    .right_aligned();
 
     // The bar belongs to the file in flight. A row with none -- a deletion,
     // which is done or not done -- leaves it empty rather than inventing
     // motion for it; the aggregate bar below is the one that moves, and with
-    // deletions counted it now does.
-    let fraction = current.as_ref().map_or(0.0, |c| c.fraction());
+    // deletions counted it now does. A finished run fills it, because the
+    // last file it describes did finish.
+    let fraction = match (&current, finished) {
+        (Some(c), _) => c.fraction(),
+        (None, true) => 1.0,
+        (None, false) => 0.0,
+    };
 
     frame.render_widget(
         Gauge::default()
@@ -185,12 +198,13 @@ fn draw_bars(frame: &mut Frame<'_>, transfer: &Transfer, palette: &Palette, area
                     .title_top(Line::from(Span::styled(
                         title,
                         Style::default().fg(palette.fg),
-                    ))),
+                    )))
+                    .title_top(what),
             )
-            .gauge_style(Style::default().fg(palette.accent))
+            .gauge_style(Style::default().fg(if finished { palette.ok } else { palette.accent }))
             .ratio(fraction)
             .label(current.map_or_else(
-                || "-".to_string(),
+                || if finished { "done" } else { "-" }.to_string(),
                 |c| format!("{} / {}", format_size(c.done), format_size(c.total)),
             )),
         current_area,
@@ -409,25 +423,46 @@ mod tests {
             .join("\n")
     }
 
-    /// **A finished run has no file in flight, so it does not draw a bar for
-    /// one.**
+    /// **A finished run says it is done, in a panel that stays put.**
     ///
-    /// Reported from a push that had just succeeded: an empty gauge titled
-    /// `(between files)` sitting under a header that said `done`, which reads
-    /// as something still waiting to happen. It describes the file being
-    /// copied *now*, and once nothing is being copied there is nothing for it
-    /// to say.
+    /// Reported twice. First as an empty gauge titled `(between files)` under
+    /// a header reading `done`, which is a thing still waiting to happen.
+    /// Then, once it was removed on a finished run, as a box that flickered
+    /// into existence and vanished on any short transfer -- taking the rows
+    /// below it up three lines as it went. A panel that moves is harder to
+    /// read than one that says what state it is in.
     #[test]
-    fn a_finished_run_draws_no_per_file_bar() {
+    fn a_finished_run_says_done_rather_than_vanishing() {
         let drawn = render(&empty_transfer(), 80, 14);
 
         assert!(
             !drawn.contains("between files"),
-            "a finished run must not advertise a file it is between:\n{drawn}"
+            "a finished run is not between anything:\n{drawn}"
+        );
+        assert!(
+            drawn.contains("(done)"),
+            "it has to say what state it is in:\n{drawn}"
         );
         assert!(
             drawn.contains("100% of the plan"),
-            "the plan bar is the one that stays:\n{drawn}"
+            "and the plan bar is still there:\n{drawn}"
         );
+    }
+
+    /// Not an assertion -- a viewer, so the panel can be read as drawn.
+    #[test]
+    #[ignore = "a viewer: cargo test -- --ignored --nocapture finished_screen"]
+    fn the_finished_screen_as_drawn() {
+        for line in render(&empty_transfer(), 100, 14).lines() {
+            println!("|{line}");
+        }
+    }
+
+    /// The panel says what it is, so its title being a filename and its
+    /// contents a percentage is not a puzzle.
+    #[test]
+    fn the_per_file_bar_is_labelled() {
+        let drawn = render(&empty_transfer(), 80, 14);
+        assert!(drawn.contains("per-file progress"), "{drawn}");
     }
 }
