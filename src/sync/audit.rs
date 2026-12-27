@@ -170,6 +170,89 @@ impl Entry {
         }
     }
 
+    /// An entry for an archive that was taken.
+    ///
+    /// `items` carries **failures only**, unlike a sync's entry. A sync's
+    /// per-file record is the only account of what it did; an archive's is
+    /// the archive, which is still sitting in the store to be listed. Writing
+    /// twelve hundred `transferred` lines into one log line would bury the
+    /// one file that could not be read.
+    pub fn archived(
+        at: DateTime<Utc>,
+        root: &str,
+        id: &str,
+        outcome: &crate::archive::write::Outcome,
+    ) -> Self {
+        Self {
+            at,
+            mode: "archive".into(),
+            // Nothing was delegated, so this is not an engine in the
+            // `native`/`rsync` sense -- but the column answers how the bytes
+            // got there, and for an archive the interesting form of that is
+            // whether they moved at all. The viewer renders
+            // `<mode> via <engine>`, which makes this "archive via hardlink"
+            // rather than the mode said twice.
+            engine: if outcome.linked > 0 {
+                "hardlink"
+            } else {
+                "copy"
+            }
+            .into(),
+            source: root.to_owned(),
+            destination: id.to_owned(),
+            applied: outcome.files,
+            failed: outcome.failures.len(),
+            skipped: outcome.symlinks_skipped,
+            bytes: outcome.bytes.saturating_sub(outcome.linked_bytes),
+            refused: None,
+            confirmed: true,
+            items: outcome
+                .failures
+                .iter()
+                .map(|failure| Item {
+                    path: failure.path.display().to_string(),
+                    action: "archive".into(),
+                    outcome: "failed".into(),
+                    bytes: None,
+                    detail: Some(failure.why.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// An entry for an archive that was deleted.
+    ///
+    /// Recorded because "where did eight hundred megabytes go" is a question
+    /// this log should be able to answer, and because a note is destroyed
+    /// with the copy -- the deletion is the last place it can be written
+    /// down.
+    pub fn archive_deleted(at: DateTime<Utc>, meta: &crate::archive::Meta) -> Self {
+        Self {
+            at,
+            mode: "archive delete".into(),
+            engine: "none".into(),
+            source: meta.id.clone(),
+            destination: meta.root.display().to_string(),
+            applied: meta.files,
+            failed: 0,
+            skipped: 0,
+            bytes: meta.unshared_bytes(),
+            refused: None,
+            confirmed: true,
+            items: vec![Item {
+                path: meta.id.clone(),
+                action: "archive".into(),
+                outcome: "deleted".into(),
+                bytes: Some(meta.bytes),
+                detail: Some(if meta.note.trim().is_empty() {
+                    "(no note)".to_owned()
+                } else {
+                    meta.note.clone()
+                }),
+            }],
+        }
+    }
+
     /// One line for the log viewer.
     pub fn summary(&self) -> String {
         if let Some(why) = &self.refused {

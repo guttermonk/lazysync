@@ -173,11 +173,16 @@ fn build<'a>(app: &App, mode: Mode) -> Vec<Line<'a>> {
 
 /// Prose under a group heading, where one line per key is not enough.
 ///
-/// The sync group is the one that needs it. "Plan a mirror" and "plan a
-/// two-way sync" describe what each key does without saying how the two
-/// differ, and the difference is which files get deleted -- the single thing
-/// somebody choosing between them needs to know, and the one they cannot
-/// discover by trying it.
+/// Two groups need it, and for one reason: a pair of keys whose difference is
+/// which files get deleted. "Plan a mirror" and "plan a two-way sync"
+/// describe what each does without saying how they differ, and so do the two
+/// restores. That is the single thing somebody choosing between them needs to
+/// know, and the one they cannot discover by trying it.
+///
+/// The archive group answers a second question as well -- what an archive is,
+/// as against the backup directory and the bisync snapshot -- because the
+/// help overlay is where somebody who has just met a third word for
+/// "a copy of a tree" will go looking.
 ///
 /// Lines rather than a paragraph: the overlay does not wrap, so the width is
 /// decided here rather than by the terminal.
@@ -192,6 +197,17 @@ fn group_note(group: &str) -> &'static [&'static str] {
             "previous run -- the first run only ever copies.",
             "Profile and watch need a sync profile named on the",
             "connection; both say so if there is none.",
+        ],
+        "Archives" => &[
+            "An archive is a tree as it was at a moment, with a",
+            "note. It is kept until you delete it -- unlike the",
+            "backup directory, which holds what one run displaced,",
+            "and unlike the bisync snapshot, which is not file",
+            "content at all.",
+            "Restore plans the files back and deletes nothing.",
+            "Restore exactly also deletes whatever the archive",
+            "does not have, making the tree identical to it.",
+            "Both open the confirmation window first.",
         ],
         _ => &[],
     }

@@ -4,6 +4,7 @@
 //! help overlay in particular is generated from the live keymap, so it cannot
 //! advertise a binding that does not exist.
 
+pub mod archives;
 mod bookmarks;
 pub mod confirm;
 pub mod form;
@@ -52,6 +53,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             app,
             &app.audit_entries,
             app.log_cursor,
+            body,
+            &mut hits,
+        ),
+        Screen::Archives => archives::draw(
+            frame,
+            app,
+            &app.archives,
+            app.archive_cursor,
             body,
             &mut hits,
         ),

@@ -12,6 +12,7 @@
 //! the browser and a literal character in a password field.
 
 pub mod app;
+pub mod archive;
 pub mod bookmarks;
 pub mod browser;
 pub mod cli;

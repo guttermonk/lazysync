@@ -552,6 +552,11 @@ Ranked by how much I think they matter.
     toggles it, because it costs one listing per subdirectory and over SFTP
     that is slow enough to feel. Directories show `-` when it is off, which
     is the honest rendering of a number nobody has measured.
+18. **Annotated archives** — done after phase 7; see §10a. A tree as it was at
+    a moment, with a note, kept until deleted and restorable through the
+    ordinary confirmation window. It is the one thing in this list that none
+    of the four sync modes covers: they all move one tree toward another, and
+    this preserves a moment.
 
 ## 10. Phases
 
@@ -673,6 +678,84 @@ fetched from somebody's server.
 the marked ones. Off until set, because Enter is the key people press without
 having decided to. A `bisync` default is refused for a selection rather than
 widened to the whole tree.
+
+**Annotated archives**, the subject of §9.18. `sa` copies the focused pane's
+tree into `$XDG_DATA_HOME/lazysync/archives/<id>/tree/` and asks for a note;
+`sA` lists what is kept; `enter` and `X` plan a restore; `r` corrects a note;
+`dd` removes an archive. The practice it replaces is hand-made directory
+copies with the note in the folder name — which works, and does not scale:
+no sharing, no listing, no restore, and a typo in a note is a rename.
+
+**The word was the first decision.** `.lazysync-backup/` holds what one plan
+displaced and the bisync state holds what two sides last agreed on, so a third
+thing called either would have made all three ambiguous in the README, the key
+bar and the audit log. *Archive* is the only one of the three that is kept
+until you delete it, annotated, and restorable — the same reasoning that
+labels `sm` `mirror push` rather than `mirror`.
+
+**restic was rejected on `delegate.rs`'s own rule.** It fits the grain — two
+modules already shell out, `package.nix` already takes a `syncBackends`
+override, and its deduplication is block-level where this is file-level — but
+*delegate the bytes, not the decisions* cannot be satisfied by a tool that owns
+the repository format. lazysync could not list what an archive holds, could not
+build a restore plan row by row, could not show both sides before an overwrite,
+and could not put `safety::check` in front of a restore; `restic restore`
+decides what to overwrite and does it. Behind that: a runtime dependency on the
+one feature whose point is still being readable in five years, a repository to
+keep healthy, and a key that — since a bookmark never holds a secret — would
+live in the keyring, making an archive unreadable from a rescue shell.
+
+So: hardlinks. An unchanged file is linked to the newest complete archive of
+the same tree, which is what makes thirteen copies of one site cost one tree
+plus the differences. **The comparison needed a third clause that size and
+mtime do not give.** Local timestamps compare to the second, so a file edited
+in the same second it was archived, to the same length, reads as untouched —
+and the archive would then link to the *previous* copy and hold content the
+tree no longer has, while reporting that it preserved the tree. A missed
+update in a sync is a file that syncs next time; this is a copy claiming to be
+a moment it is not. `unchanged` therefore also requires the file to predate the
+base archive's own timestamp, since any write moves the mtime past it. The
+test writes a same-length change in the same second and asserts the inodes
+differ.
+
+**The note lives inside the archive**, so deleting one is a single
+`remove_dir_all` and there is no window where a note outlives its copy or the
+other way round. A sidecar beside the directory and a central index were both
+considered: each needs a repair rule for the orphan, and an index also has to
+be rewritten rather than appended, so a crash while deleting one archive could
+lose the notes of the others. `meta.json` sits beside `tree/` rather than in
+it, so a restore never writes lazysync's bookkeeping into the user's tree, and
+`complete` is written `false` first and flipped last — a cancelled copy is
+removed on the spot, and the flag is for the crash that got no chance.
+
+**A restore opens the archive in the other pane**, which is not presentation.
+`Transfer::step` takes both panes and each row names the side it writes to, so
+the roots a plan is applied against are the *panes'* roots: a plan whose source
+was a directory no pane held would have been reviewed against the archive and
+applied against whatever the pane was showing. That is the class of bug that
+reported success while writing to the wrong side twice in phase 6. So the left
+pane goes to the tree the archive recorded, the right becomes the archive, and
+the restore is an ordinary local-to-local pull — `MirrorPull` for the exact
+one, which is the only difference between the two.
+
+**`archive.read_only` ships off, against the plan it was written into.**
+Taking the write bits off archived copies protects the inodes they share from
+anything that writes in place, which is why the option exists -- but a restore
+preserves the mode it reads, like every sync, so archiving with it on and
+restoring hands back a tree of `0444` files: recovered and uneditable. Found
+by measuring rather than by reasoning, which is the point of writing it down
+here: the test printed `100444`. A certainty is worse than a hazard that needs
+an in-place editor pointed at an archive, so the option stays and the default
+inverts, and `tests/archives.rs` now asserts that a restored file is writable.
+
+Two smaller findings. The walk shares `Planning` with the sync planner through
+a `Walked` sum type rather than getting a second in-flight struct, because what
+would have been duplicated is the stop key's grace period and the status line
+that counts it down — and the copy nobody tested would have been the second
+one. And the `s` prefix gaining two continuations pushed `ctrl+c back` off a
+110-column which-key bar, which is precisely the state that bar exists to
+prevent: the cancel hint is now reserved before the continuations are laid
+out, so a long list can no longer truncate away the way out of itself.
 
 ## 11. Open questions
 

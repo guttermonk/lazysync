@@ -64,6 +64,7 @@ pub struct Config {
     pub compare: Compare,
     pub transfer: Transfer,
     pub safety: Safety,
+    pub archive: Archive,
     pub confirm: Confirm,
     pub theme: Theme,
 
@@ -91,6 +92,7 @@ impl Default for Config {
             compare: Compare::default(),
             transfer: Transfer::default(),
             safety: Safety::default(),
+            archive: Archive::default(),
             confirm: Confirm::default(),
             theme: Theme::default(),
             keys: BTreeMap::new(),
@@ -571,6 +573,85 @@ impl Default for Safety {
     }
 }
 
+/// `[archive]`
+///
+/// What an archive is, and why it is not called a backup or a snapshot, is
+/// settled in [`crate::archive`]. These are the knobs over it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Archive {
+    /// Where archives are kept. Empty means the default under the data
+    /// directory -- see [`Self::resolved_dir`].
+    ///
+    /// It must not sit inside a tree you archive: an archive of a directory
+    /// containing the archives would copy every earlier one into the newest,
+    /// and a mirror would then sync them. `App::take_archive` refuses that
+    /// outright rather than producing it, which is the same call
+    /// `safety`'s backup directory made by being excluded from planning.
+    pub dir: PathBuf,
+
+    /// Hardlink files that have not changed since the newest complete archive
+    /// of the same tree, instead of copying them again.
+    ///
+    /// On, because without it thirteen archives of one site cost thirteen
+    /// copies, which is the practice this feature replaces. Turn it off and
+    /// every archive is an independent tree, which is slower, larger, and
+    /// immune to anything that writes an archived file in place.
+    pub dedup: bool,
+
+    /// Drop the write bits on archived files once they are written.
+    ///
+    /// **Off**, after measuring what it does to a restore. A hardlinked file
+    /// is the *same file* in every archive holding it, so an editor writing
+    /// in place would rewrite history in all of them -- which is a real
+    /// hazard and the reason this option exists. But the restore path
+    /// preserves the source's mode, as every sync does, so archiving with
+    /// this on and restoring hands back a tree of `0444` files: the site is
+    /// recovered and cannot be edited. A certainty is worse than a hazard,
+    /// and the hazard needs an editor that writes in place *and* someone
+    /// pointing it at the archive.
+    ///
+    /// Turn it on where the store is somewhere other people reach, and know
+    /// that what comes back out of it is read-only until you `chmod` it.
+    pub read_only: bool,
+
+    /// gitignore-syntax patterns excluded from archives.
+    ///
+    /// Deliberately not a sync profile's `exclude`, and empty rather than
+    /// inherited: a sync excludes what the other side should not receive, an
+    /// archive excludes what is not worth keeping, and those are different
+    /// questions with different answers. A `node_modules` you would never
+    /// upload may be exactly what makes an old archive runnable.
+    pub exclude: Vec<String>,
+}
+
+impl Default for Archive {
+    fn default() -> Self {
+        Self {
+            dir: PathBuf::new(),
+            dedup: true,
+            read_only: false,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+impl Archive {
+    /// Where the archives actually go.
+    ///
+    /// `$XDG_DATA_HOME/lazysync/archives` rather than the state directory
+    /// that holds the audit log and the bisync snapshots. Those are
+    /// bookkeeping lazysync can rebuild or do without; an archive is the
+    /// user's own data, is the largest thing lazysync writes, and is the one
+    /// thing here that a backup of the home directory must not skip.
+    pub fn resolved_dir(&self) -> PathBuf {
+        if !self.dir.as_os_str().is_empty() {
+            return self.dir.clone();
+        }
+        data_dir().join("archives")
+    }
+}
+
 /// `[confirm]`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -680,6 +761,22 @@ pub fn state_dir() -> PathBuf {
     }
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("lazysync")
+}
+
+/// `$XDG_DATA_HOME/lazysync`, for what the user would be upset to lose.
+///
+/// Separate from [`state_dir`] on the one distinction that matters when a
+/// home directory is backed up selectively: the state directory holds the
+/// audit log and the bisync snapshots, which lazysync can rebuild or carry on
+/// without, while this holds archives -- copies of trees that exist nowhere
+/// else by the time anybody wants one.
+pub fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LAZYSYNC_DEV_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("lazysync")
 }

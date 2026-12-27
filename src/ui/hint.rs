@@ -68,17 +68,54 @@ pub fn fitted(keymap: &Keymap, items: &[(Action, &str)], width: usize) -> String
 /// starts from the combos that continue a chord and asks what each one does,
 /// rather than starting from actions and asking what each is bound to.
 pub fn fitted_pairs(items: &[(String, &str)], width: usize) -> String {
+    fitted_pairs_with_exit(items, None, width)
+}
+
+/// The same, with one pair that is never the one dropped.
+///
+/// `exit` is the key that backs out of whatever the other pairs are offering,
+/// and it is reserved for before anything else is laid out. The ordinary
+/// truncation drops from the tail, and the way out is appended last -- so on
+/// a bar with enough items the first thing to fall off the end was the only
+/// hint that said how to stop. Which is exactly the state the which-key bar
+/// was written to prevent: a chord in progress with no visible way back.
+///
+/// Reported by a `s` prefix that grew to nine continuations and pushed
+/// `ctrl+c back` off a 110-column terminal.
+pub fn fitted_pairs_with_exit(
+    items: &[(String, &str)],
+    exit: Option<(String, &str)>,
+    width: usize,
+) -> String {
+    let tail = exit
+        .as_ref()
+        .map(|(combo, label)| format!(" \u{b7} {combo} {label}"))
+        .unwrap_or_default();
+
+    // The reservation is what makes the exit survive, and it is deliberately
+    // the *only* thing reserved. Anything else held back -- an ellipsis for
+    // what was dropped, say -- would be decoration able to cost a real hint
+    // its place on a narrow bar, and the first hint it would cost is the one
+    // at the front.
+    let room = width.saturating_sub(tail.chars().count());
     let mut out = String::new();
+
     for (combo, label) in items {
         let piece = if out.is_empty() {
             format!(" {combo} {label}")
         } else {
             format!(" \u{b7} {combo} {label}")
         };
-        if out.chars().count() + piece.chars().count() > width {
+        if out.chars().count() + piece.chars().count() > room {
             break;
         }
         out.push_str(&piece);
+    }
+
+    // Never on its own: a bar reading only `esc back` would have reserved the
+    // width for the way out of something it could not name.
+    if !out.is_empty() {
+        out.push_str(&tail);
     }
     out
 }

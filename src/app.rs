@@ -18,6 +18,7 @@ use std::{
 use chrono::{DateTime, Utc};
 
 use crate::{
+    archive::{self, Store as ArchiveStore},
     bookmarks::{secrets, Bookmark, BookmarkStore},
     browser::{
         sync_browse::{self, Followed},
@@ -110,6 +111,16 @@ pub enum PromptKind {
     Rename { from: String },
     /// Octal permission bits for `name`, pre-filled with what it has now.
     Chmod { name: String },
+
+    /// Why a tree is being archived, asked before the copy starts.
+    ///
+    /// Asked first rather than afterwards because the answer is the reason
+    /// you are archiving at all, and it is already in your head at the
+    /// moment you press the key. An archive whose note is "I will fill that
+    /// in later" is the folder-name practice this feature replaces.
+    ArchiveNote { root: String },
+    /// A correction to an archive's note, pre-filled with the old one.
+    EditArchiveNote { id: String },
 }
 
 impl PromptKind {
@@ -121,6 +132,8 @@ impl PromptKind {
             Self::NewDir => "new directory: ".into(),
             Self::Rename { from } => format!("rename {from} to: "),
             Self::Chmod { name } => format!("mode for {name}: "),
+            Self::ArchiveNote { root } => format!("note for the archive of {root}: "),
+            Self::EditArchiveNote { .. } => "note: ".into(),
         }
     }
 
@@ -139,6 +152,8 @@ impl PromptKind {
             Self::NewDir => "new directory",
             Self::Rename { .. } => "rename",
             Self::Chmod { .. } => "permissions",
+            Self::ArchiveNote { .. } => "archive",
+            Self::EditArchiveNote { .. } => "note",
         }
     }
 
@@ -152,6 +167,8 @@ impl PromptKind {
             Self::Password { bookmark } => Some(bookmark),
             Self::Rename { from } => Some(from),
             Self::Chmod { name } => Some(name),
+            Self::ArchiveNote { root } => Some(root),
+            Self::EditArchiveNote { id } => Some(id),
         }
     }
 
@@ -300,6 +317,14 @@ pub enum Pending {
     /// and resolving "whatever is selected now" at that point would delete
     /// something other than what the dialog named.
     DeleteEntries { pane: usize, names: Vec<String> },
+    /// Delete this archive: the copy and the note together.
+    ///
+    /// The id is captured when the dialog opens rather than read back from
+    /// the cursor when it is answered, for the reason `DeleteEntries` gives:
+    /// the answer arrives a keystroke later, and resolving "whatever is
+    /// selected now" at that point removes something the question never
+    /// named.
+    DeleteArchive { id: String },
     /// Nothing. The answer was "no" and no has no side effect.
     Nothing,
 }
@@ -324,6 +349,8 @@ pub enum Screen {
     Transfer,
     /// The audit log: what previous runs actually did.
     Log,
+    /// The archives: kept copies of a tree, each with its note.
+    Archives,
 }
 
 /// Everything the UI draws and the event loop mutates.
@@ -411,6 +438,10 @@ pub struct App {
     /// stale in the one place staleness is confusing.
     pub audit_entries: Vec<crate::sync::audit::Entry>,
     pub log_cursor: usize,
+
+    /// The archives, newest first, as of the last time the screen was opened.
+    pub archives: Vec<archive::Meta>,
+    pub archive_cursor: usize,
     /// Whether a human reviewed the plan in flight. False for watch mode's
     /// unattended syncs, which is the distinction the log exists to record.
     transfer_confirmed: bool,
@@ -507,7 +538,7 @@ pub struct App {
 /// a listing is out: the backends are genuinely elsewhere.
 pub struct Planning {
     /// The backends, in pane order, and what the walk produced.
-    answer: mpsc::Receiver<([Box<dyn Vfs>; 2], Plan)>,
+    answer: mpsc::Receiver<([Box<dyn Vfs>; 2], Walked)>,
     /// Where the walk has got to, and the flag that stops it.
     counts: Arc<progress::Counts>,
     since: Instant,
@@ -531,6 +562,22 @@ pub struct Planning {
 /// Carried rather than recomputed, because by the time the plan lands the
 /// panes may have been reloaded and the marks that scoped it are no longer
 /// the fact they were when the key was pressed.
+/// What a walk on the worker thread produced.
+///
+/// Two walks share the thread, the stop key, the grace period and the status
+/// line that counts directories, because the thing that made them worth
+/// moving off the drawing thread is the same: they list a whole tree, and a
+/// remote listing can hold for as long as a socket's stall timeout. A sum
+/// type rather than a second `Planning` struct -- duplicating that machinery
+/// would mean two copies of the give-up logic, and the second one would be
+/// the one nobody tested.
+enum Walked {
+    Planned(Box<Plan>),
+    /// A copy that has been taken, or stopped part way.
+    Archived(Box<archive::write::Outcome>),
+}
+
+/// What to do with a finished walk.
 enum Planned {
     OneWay {
         mode: SyncMode,
@@ -545,6 +592,9 @@ enum Planned {
         remote_key: String,
         first_run: bool,
     },
+    /// Finish the archive this walk was filling: flip `complete`, or clear
+    /// the remains away if it was stopped.
+    Archive { meta: Box<archive::Meta> },
 }
 
 impl App {
@@ -604,6 +654,8 @@ impl App {
             transfer_engine: "native",
             audit_entries: Vec::new(),
             log_cursor: 0,
+            archives: Vec::new(),
+            archive_cursor: 0,
             transfer_confirmed: true,
             last_report: None,
             transfer: None,
@@ -661,6 +713,7 @@ impl App {
             Screen::Confirm => Mode::Confirm,
             Screen::Transfer => Mode::Queue,
             Screen::Log => Mode::Log,
+            Screen::Archives => Mode::Archives,
         }
     }
 
@@ -778,6 +831,7 @@ impl App {
             Mode::Question => self.handle_question(action),
             Mode::Queue => self.handle_queue(action),
             Mode::Log => self.handle_log(action),
+            Mode::Archives => self.handle_archives(action),
         }
     }
 
@@ -883,7 +937,9 @@ impl App {
             | PromptKind::NewFile
             | PromptKind::NewDir
             | PromptKind::Rename { .. }
-            | PromptKind::Chmod { .. } => {}
+            | PromptKind::Chmod { .. }
+            | PromptKind::ArchiveNote { .. }
+            | PromptKind::EditArchiveNote { .. } => {}
         }
     }
 
@@ -978,6 +1034,16 @@ impl App {
                 None
             }
 
+            Target::ArchiveEntry(index) => {
+                self.archive_cursor = index.min(self.archives.len().saturating_sub(1));
+                // The keyboard's own action, which opens a plan and moves
+                // nothing -- so the worst a double click can do here is show
+                // somebody a confirmation window. The restore that deletes is
+                // on a key the mouse has no way to reach, which is the right
+                // way round.
+                double.then_some(Action::RestoreArchive)
+            }
+
             Target::Answer(answer) => {
                 let Overlay::Question(question) = &mut self.overlay else {
                     return None;
@@ -1036,6 +1102,11 @@ impl App {
             Target::LogEntry(_) => {
                 let last = self.audit_entries.len().saturating_sub(1);
                 self.log_cursor = self.log_cursor.saturating_add_signed(delta).min(last);
+            }
+
+            Target::ArchiveEntry(_) => {
+                let last = self.archives.len().saturating_sub(1);
+                self.archive_cursor = self.archive_cursor.saturating_add_signed(delta).min(last);
             }
 
             Target::Help => {
@@ -1691,6 +1762,8 @@ impl App {
             Action::SyncBisync => self.begin_sync(SyncMode::Bisync),
             Action::ToggleWatch => self.toggle_watch(),
             Action::ShowLog => self.open_log(),
+            Action::TakeArchive => self.take_archive(),
+            Action::ShowArchives => self.open_archives(),
             Action::OpenExternal => self.open_external(),
 
             Action::NewFile => self.ask_name(PromptKind::NewFile, String::new()),
@@ -1852,6 +1925,16 @@ impl App {
                     PromptKind::NewDir => self.create_directory(input.trim()),
                     PromptKind::Rename { from } => self.rename_entry(&from, input.trim()),
                     PromptKind::Chmod { name } => self.chmod_entry(&name, &input),
+                    // Trimmed, but an empty one is accepted. A note is the
+                    // point of an archive, and refusing to take one without
+                    // prose would be demanding it at the worst possible
+                    // moment -- immediately before the risky change the
+                    // archive is being taken against. The list says
+                    // `(no note)`, and the note key fixes it later.
+                    PromptKind::ArchiveNote { .. } => self.begin_archive(input.trim()),
+                    PromptKind::EditArchiveNote { id } => {
+                        self.set_archive_note(&id, input.trim());
+                    }
                 }
             }
             Action::Cancel => {
@@ -2003,7 +2086,7 @@ impl App {
                     (&mut second[0], &mut first[0])
                 };
 
-                diff::plan_with_filters(
+                Walked::Planned(Box::new(diff::plan_with_filters(
                     diff::Endpoint {
                         fs: source.as_mut(),
                         root: &source_root,
@@ -2019,7 +2102,7 @@ impl App {
                     &filters,
                     scope.as_ref(),
                     progress,
-                )
+                )))
             }
         };
 
@@ -2048,19 +2131,19 @@ impl App {
     /// ready by the time the key press returns.
     fn start_walk<W>(&mut self, label: String, next: Planned, walk: W)
     where
-        W: FnOnce(&mut [Box<dyn Vfs>; 2], &mut dyn progress::Progress) -> Plan + Send + 'static,
+        W: FnOnce(&mut [Box<dyn Vfs>; 2], &mut dyn progress::Progress) -> Walked + Send + 'static,
     {
         if !self.panes.iter().any(|pane| pane.vfs.has_session()) {
             let mut local = [
                 self.panes[0].lend("planning a sync"),
                 self.panes[1].lend("planning a sync"),
             ];
-            let plan = walk(&mut local, &mut progress::Silent);
+            let walked = walk(&mut local, &mut progress::Silent);
             let [first, second] = local;
             self.panes[0].take_back(first);
             self.panes[1].take_back(second);
 
-            self.finish_plan(plan, next);
+            self.finish_walk(walked, next);
             return;
         }
 
@@ -2079,8 +2162,8 @@ impl App {
         let reporting = Arc::clone(&counts);
         thread::spawn(move || {
             let mut sink = progress::Shared::new(reporting);
-            let plan = walk(&mut lent, &mut sink);
-            let _ = answer.send((lent, plan));
+            let walked = walk(&mut lent, &mut sink);
+            let _ = answer.send((lent, walked));
         });
 
         self.status = format!("{label}...");
@@ -2212,10 +2295,19 @@ impl App {
             }
         }
 
+        // Named for what was being waited on. An archive left half-written is
+        // not cleared away here, deliberately: the thread that is filling it
+        // is still alive and still writing, so the directory is not ours to
+        // remove. Its `complete: false` is what the list reads to show it as
+        // the remains of a run rather than as a restore point.
+        let noun = match planning.next {
+            Planned::Archive { .. } => "the archive",
+            Planned::OneWay { .. } | Planned::Bisync { .. } => "the plan",
+        };
         self.status = if reopened.is_empty() {
-            "stopped waiting for the plan".into()
+            format!("stopped waiting for {noun}")
         } else {
-            format!("stopped waiting for the plan -- {}", reopened.join(", "))
+            format!("stopped waiting for {noun} -- {}", reopened.join(", "))
         };
         self.status_kind = StatusKind::Problem;
     }
@@ -2309,7 +2401,7 @@ impl App {
         }
 
         match planning.answer.try_recv() {
-            Ok((lent, plan)) => {
+            Ok((lent, walked)) => {
                 let Some(planning) = self.planning.take() else {
                     return true;
                 };
@@ -2317,7 +2409,7 @@ impl App {
                 self.panes[0].take_back(first);
                 self.panes[1].take_back(second);
 
-                self.finish_plan(plan, planning.next);
+                self.finish_walk(walked, planning.next);
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -2335,18 +2427,44 @@ impl App {
     }
 
     /// What the walk produced, once it is back on the main thread.
-    fn finish_plan(&mut self, plan: Plan, next: Planned) {
-        match next {
-            Planned::OneWay {
-                mode,
-                scoped_names,
-                unattended,
-            } => self.finish_one_way(plan, mode, &scoped_names, unattended),
-            Planned::Bisync {
-                local_root,
-                remote_key,
-                first_run,
-            } => self.finish_bisync(plan, &local_root, &remote_key, first_run),
+    fn finish_walk(&mut self, walked: Walked, next: Planned) {
+        match (walked, next) {
+            (
+                Walked::Planned(plan),
+                Planned::OneWay {
+                    mode,
+                    scoped_names,
+                    unattended,
+                },
+            ) => self.finish_one_way(*plan, mode, &scoped_names, unattended),
+            (
+                Walked::Planned(plan),
+                Planned::Bisync {
+                    local_root,
+                    remote_key,
+                    first_run,
+                },
+            ) => self.finish_bisync(*plan, &local_root, &remote_key, first_run),
+            (Walked::Archived(outcome), Planned::Archive { meta }) => {
+                self.finish_archive(&meta, *outcome);
+            }
+            // The walk and what to do with it are chosen by the same call, so
+            // these cannot disagree unless lazysync is wrong about itself.
+            // Logged rather than panicked: the walk has already finished, the
+            // panes are already back, and taking the program down over a
+            // bookkeeping mismatch would lose more than it reports.
+            (walked, next) => tracing::error!(
+                "a {} walk came back as something to {}",
+                match walked {
+                    Walked::Planned(_) => "planning",
+                    Walked::Archived(_) => "archiving",
+                },
+                match next {
+                    Planned::OneWay { .. } => "plan one way",
+                    Planned::Bisync { .. } => "bisync",
+                    Planned::Archive { .. } => "archive",
+                }
+            ),
         }
     }
 
@@ -2530,7 +2648,7 @@ impl App {
             let local_root = local_root.clone();
             move |panes: &mut [Box<dyn Vfs>; 2], progress: &mut dyn progress::Progress| {
                 let (first, second) = panes.split_at_mut(1);
-                bisync::plan(
+                Walked::Planned(Box::new(bisync::plan(
                     diff::Endpoint {
                         fs: first[0].as_mut(),
                         root: &local_root,
@@ -2545,7 +2663,7 @@ impl App {
                     &config,
                     &filters,
                     progress,
-                )
+                )))
             }
         };
 
@@ -3132,6 +3250,519 @@ impl App {
         }
     }
 
+    // ── Archives ─────────────────────────────────────────────────────────
+
+    /// The store this configuration keeps archives in.
+    fn archive_store(&self) -> ArchiveStore {
+        ArchiveStore::from_config(&self.config.archive)
+    }
+
+    /// Where archives are kept, for the screen that lists them.
+    ///
+    /// Shown for the reason the audit log shows its own path: the archives
+    /// are the largest thing lazysync writes, and somebody looking at this
+    /// screen is entitled to know which directory is holding them without
+    /// reading the config to find out.
+    pub fn archive_dir(&self) -> PathBuf {
+        self.config.archive.resolved_dir()
+    }
+
+    /// Take an archive of the focused pane's tree.
+    ///
+    /// Everything that can be refused is refused *here*, before the note is
+    /// asked for: discovering that a tree cannot be archived after typing a
+    /// sentence about why you were archiving it is the same mistake
+    /// `prepare_edit` avoids by resolving the editor before the screen goes
+    /// away.
+    fn take_archive(&mut self) {
+        if self.planning_in_flight() {
+            self.status = "a walk is already out; wait for it or stop it".into();
+            return;
+        }
+
+        let pane = self.focus;
+        let root = self.panes[pane].path().to_path_buf();
+
+        // A ghost is a position in the *other* pane's tree that does not
+        // exist here. There is nothing to copy.
+        if self.panes[pane].is_ghost() {
+            self.status = "this pane is standing in a directory that is not there".into();
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        // Local only, for now, and said rather than discovered. Archiving a
+        // remote tree means downloading all of it -- every time, since the
+        // comparison that decides what can be shared has to list the far side
+        // first -- and lazysync would be doing it with one status line and no
+        // way to resume. The refusal names the way round it, because `sl`
+        // followed by this key is the same thing with a reviewable plan in
+        // the middle.
+        if self.panes[pane].vfs.scheme() != "local" {
+            self.status = format!(
+                "only local trees can be archived; pull {} first, then archive the copy",
+                self.panes[pane].vfs.display_path(&root)
+            );
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        // The store inside the tree would copy every earlier archive into the
+        // newest one, and double on every run. Refused rather than filtered:
+        // an exclusion the user could override in their own config is not a
+        // guard, which is the lesson `safety.backup_dir` taught by being
+        // excluded from planning rather than trusted to be listed.
+        let store = self.archive_store();
+        if store.dir().starts_with(&root) {
+            self.status = format!(
+                "the archive store is inside this tree ({}); move archive.dir out of it",
+                store.dir().display()
+            );
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        if let Err(e) = Filters::parse(&self.config.archive.exclude) {
+            self.status = format!("archive.exclude: {e}");
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        self.overlay = Overlay::Prompt(Prompt {
+            kind: PromptKind::ArchiveNote {
+                root: root.display().to_string(),
+            },
+            input: TextInput::new(""),
+        });
+    }
+
+    /// Start the copy, once the note has been typed.
+    fn begin_archive(&mut self, note: &str) {
+        let pane = self.focus;
+        let root = self.panes[pane].path().to_path_buf();
+        let store = self.archive_store();
+
+        // Rebuilt rather than carried through the prompt, which holds strings
+        // and not a compiled matcher. `take_archive` has already refused a
+        // pattern that will not parse, so the other arm here is reachable
+        // only if the config changed between two keystrokes -- reported
+        // rather than unwrapped, since a panic is never the right answer to
+        // somebody's config file.
+        let Ok(filters) = Filters::parse(&self.config.archive.exclude) else {
+            self.status = "archive.exclude could not be parsed".into();
+            self.status_kind = StatusKind::Problem;
+            return;
+        };
+
+        let meta = match store.begin(&root, note, Utc::now()) {
+            Ok(meta) => meta,
+            Err(e) => {
+                self.status = format!("could not start the archive: {e}");
+                self.status_kind = StatusKind::Problem;
+                return;
+            }
+        };
+
+        // The previous archive and *when it was taken*: the second half is
+        // what stops a file edited within a second of being archived from
+        // being shared instead of copied. See `archive::write::unchanged`.
+        let base = store
+            .newest_complete_for(&root)
+            .map(|previous| archive::write::Base {
+                tree: store.tree_of(&previous.id),
+                taken: previous.created,
+            });
+        let tree = store.tree_of(&meta.id);
+        let dedup = self.config.archive.dedup;
+        let read_only = self.config.archive.read_only;
+        let label = root.display().to_string();
+        let walked_root = root.clone();
+
+        let walk = move |panes: &mut [Box<dyn Vfs>; 2], progress: &mut dyn progress::Progress| {
+            let settings = archive::write::Settings {
+                base,
+                dedup,
+                read_only,
+                filters: &filters,
+            };
+
+            let outcome = archive::write::write(
+                panes[pane].as_mut(),
+                &walked_root,
+                &tree,
+                &settings,
+                progress,
+            )
+            .unwrap_or_else(|e| archive::write::Outcome {
+                // The root itself could not be read, so the one failure is
+                // the whole tree. Carried as an outcome rather than thrown,
+                // because the panes have to come back off the thread either
+                // way and `finish_archive` is where the remains are cleared.
+                failures: vec![archive::write::Failure {
+                    path: walked_root.clone(),
+                    why: e.to_string(),
+                }],
+                ..Default::default()
+            });
+
+            Walked::Archived(Box::new(outcome))
+        };
+
+        // Both panes are lent, though only one is read. The browser is frozen
+        // while a walk is out either way -- see `tui`, which accepts nothing
+        // but quit and stop -- and handing the walk one pane while leaving
+        // the other usable would be offering a browser that cannot be drawn.
+        self.start_walk(
+            format!("archiving {label}"),
+            Planned::Archive {
+                meta: Box::new(meta),
+            },
+            walk,
+        );
+    }
+
+    /// Flip the archive to complete, or clear away what was stopped.
+    fn finish_archive(&mut self, meta: &archive::Meta, outcome: archive::write::Outcome) {
+        let store = self.archive_store();
+
+        // A stopped copy is debris, not a short archive. The same call
+        // `sync::transfer` makes about a partial file: half of something is
+        // not a smaller version of it, and offering it as a restore point
+        // would invite restoring half a tree over a whole one.
+        //
+        // A copy that took *nothing* and failed is the same thing arrived at
+        // differently -- an unreadable root, a full disk -- and must not be
+        // flipped to complete either. An archive of an empty directory is
+        // genuinely empty and has no failure to report, which is why the two
+        // are told apart by the failures rather than by the count alone.
+        let took_nothing = outcome.files == 0 && !outcome.failures.is_empty();
+        if outcome.cancelled || took_nothing {
+            let removed = store.delete(&meta.id);
+            let why = if took_nothing {
+                outcome
+                    .failures
+                    .first()
+                    .map_or_else(|| "nothing could be read".to_owned(), |f| f.why.clone())
+            } else {
+                "stopped".to_owned()
+            };
+
+            self.status = match removed {
+                Ok(()) => format!("the archive was not taken: {why}"),
+                Err(e) => format!(
+                    "the archive was not taken ({why}), and {} is still there: {e}",
+                    meta.id
+                ),
+            };
+            self.status_kind = if took_nothing {
+                StatusKind::Problem
+            } else {
+                StatusKind::Answer
+            };
+            return;
+        }
+
+        let mut done = meta.clone();
+        done.files = outcome.files;
+        done.dirs = outcome.dirs;
+        done.bytes = outcome.bytes;
+        done.linked = outcome.linked;
+        done.linked_bytes = outcome.linked_bytes;
+        done.symlinks_skipped = outcome.symlinks_skipped;
+        done.dedup_unavailable = outcome.dedup_unavailable.clone();
+        done.complete = true;
+
+        if let Err(e) = store.write_meta(&done) {
+            self.status = format!("the archive was taken but its note could not be written: {e}");
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        if let Err(e) = audit::append(&audit::Entry::archived(
+            Utc::now(),
+            &done.root.display().to_string(),
+            &done.id,
+            &outcome,
+        )) {
+            tracing::warn!("the audit log could not be written: {e}");
+        }
+
+        let mut line = format!(
+            "archived {} \u{2014} {} files, {}",
+            done.id,
+            done.files,
+            crate::ui::format_size(done.unshared_bytes())
+        );
+        if done.linked > 0 {
+            line.push_str(&format!(" ({} shared with the last archive)", done.linked));
+        }
+        if !outcome.failures.is_empty() {
+            line.push_str(&format!(", {} failed", outcome.failures.len()));
+        }
+        if outcome.symlinks_skipped > 0 {
+            line.push_str(&format!(", {} symlinks skipped", outcome.symlinks_skipped));
+        }
+
+        // The reason the feature exists is that thirteen copies of one site
+        // should not cost thirteen trees, so a run that silently stopped
+        // sharing is the one worth saying out loud.
+        if let Some(why) = &done.dedup_unavailable {
+            line.push_str(&format!(" \u{2014} nothing could be shared: {why}"));
+            self.status_kind = StatusKind::Problem;
+        } else if outcome.failures.is_empty() {
+            self.status_kind = StatusKind::Answer;
+        } else {
+            self.status_kind = StatusKind::Problem;
+        }
+
+        self.status = line;
+    }
+
+    /// The archive a plan is restoring from, if it is restoring from one.
+    ///
+    /// Derived from where the files are coming *from*: a source root inside
+    /// the store is an archive, and the directory immediately under the store
+    /// is its id. Nothing is remembered, so nothing can be remembered wrongly
+    /// -- including after a plan that was built and then cancelled.
+    fn restored_archive(&self, plan: &Plan) -> Option<String> {
+        let store = self.archive_dir();
+        plan.source_root
+            .strip_prefix(&store)
+            .ok()?
+            .components()
+            .next()
+            .map(|id| id.as_os_str().to_string_lossy().into_owned())
+    }
+
+    /// Open the archive list.
+    fn open_archives(&mut self) {
+        // Read fresh, like the audit log: another lazysync, or a deletion
+        // done by hand in a file manager, both change this file while the
+        // screen is not looking at it.
+        self.archives = self.archive_store().list();
+        self.archive_cursor = 0;
+        self.screen = Screen::Archives;
+        self.status = if self.archives.is_empty() {
+            "no archives yet".into()
+        } else {
+            let bytes: u64 = self
+                .archives
+                .iter()
+                .map(archive::Meta::unshared_bytes)
+                .sum();
+            format!(
+                "{} archive(s), {} on disk",
+                self.archives.len(),
+                crate::ui::format_size(bytes)
+            )
+        };
+    }
+
+    pub fn selected_archive(&self) -> Option<&archive::Meta> {
+        self.archives.get(self.archive_cursor)
+    }
+
+    /// The archive list's keys.
+    fn handle_archives(&mut self, action: Action) {
+        let last = self.archives.len().saturating_sub(1);
+        match action {
+            Action::MoveDown => self.archive_cursor = (self.archive_cursor + 1).min(last),
+            Action::MoveUp => self.archive_cursor = self.archive_cursor.saturating_sub(1),
+            Action::MoveTop => self.archive_cursor = 0,
+            Action::MoveBottom => self.archive_cursor = last,
+            Action::HalfPageDown | Action::PageDown => {
+                self.archive_cursor = (self.archive_cursor + 10).min(last);
+            }
+            Action::HalfPageUp | Action::PageUp => {
+                self.archive_cursor = self.archive_cursor.saturating_sub(10);
+            }
+
+            Action::RestoreArchive => self.restore_archive(false),
+            Action::RestoreArchiveExactly => self.restore_archive(true),
+
+            Action::EditNote => match self.selected_archive() {
+                Some(meta) => {
+                    self.overlay = Overlay::Prompt(Prompt {
+                        kind: PromptKind::EditArchiveNote {
+                            id: meta.id.clone(),
+                        },
+                        input: TextInput::new(meta.note.clone()),
+                    });
+                }
+                None => self.status = "nothing to annotate".into(),
+            },
+
+            // A question rather than a plan, and the one place in this
+            // feature that is not plan-then-confirm. A plan earns its keep by
+            // showing a comparison per row and letting rows be excluded;
+            // removing one named thing in full has neither, and twenty
+            // thousand delete rows nobody reads is a worse review than a
+            // sentence that names the archive, its note and its size.
+            Action::DeleteArchive => match self.selected_archive() {
+                Some(meta) => {
+                    let note = if meta.note.trim().is_empty() {
+                        "no note".to_string()
+                    } else {
+                        format!("{:?}", meta.note)
+                    };
+                    self.overlay = Overlay::Question(Question::new(
+                        format!(
+                            "Delete the archive {} ({note}, {} files, {})? The copy and the note \
+                             go together, and neither can be undone.",
+                            meta.id,
+                            meta.files,
+                            crate::ui::format_size(meta.unshared_bytes())
+                        ),
+                        Pending::DeleteArchive {
+                            id: meta.id.clone(),
+                        },
+                        Pending::Nothing,
+                    ));
+                }
+                None => self.status = "nothing to delete".into(),
+            },
+
+            Action::Refresh => self.open_archives(),
+            Action::Help => self.overlay = Overlay::Help { scroll: 0 },
+            Action::Cancel => {
+                self.screen = Screen::Browser;
+                self.status.clear();
+            }
+            Action::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    /// Correct an archive's note.
+    fn set_archive_note(&mut self, id: &str, note: &str) {
+        match self.archive_store().set_note(id, note) {
+            Ok(()) => {
+                // Re-read rather than patched in place: the list is a copy of
+                // what is on disk, and the one on disk is what a restore will
+                // read.
+                let cursor = self.archive_cursor;
+                self.open_archives();
+                self.archive_cursor = cursor.min(self.archives.len().saturating_sub(1));
+                self.status = format!("noted: {id}");
+                self.status_kind = StatusKind::Answer;
+            }
+            Err(e) => {
+                self.status = format!("the note could not be written: {e}");
+                self.status_kind = StatusKind::Problem;
+            }
+        }
+    }
+
+    /// Delete an archive, once the dialog has been answered.
+    fn delete_archive(&mut self, id: &str) {
+        let store = self.archive_store();
+
+        // Read before the removal, because the entry is what the log records
+        // and in a moment there will be nothing to read it from.
+        let meta = store.read_meta(id).ok();
+
+        match store.delete(id) {
+            Ok(()) => {
+                if let Some(meta) = &meta {
+                    if let Err(e) = audit::append(&audit::Entry::archive_deleted(Utc::now(), meta))
+                    {
+                        tracing::warn!("the audit log could not be written: {e}");
+                    }
+                }
+                let cursor = self.archive_cursor;
+                self.open_archives();
+                self.archive_cursor = cursor.min(self.archives.len().saturating_sub(1));
+                self.status = format!("deleted {id}");
+                self.status_kind = StatusKind::Answer;
+            }
+            Err(e) => {
+                self.status = format!("could not delete {id}: {e}");
+                self.status_kind = StatusKind::Problem;
+            }
+        }
+    }
+
+    /// Plan putting an archive back.
+    ///
+    /// **The archive is opened in the other pane**, and the restore is then an
+    /// ordinary local-to-local plan between two panes. That is not a
+    /// presentation trick: `Transfer::step` takes both panes and each row's
+    /// `target_pane` decides which side it writes to, so the roots a restore
+    /// is applied against are the *panes'* roots. A plan whose source was a
+    /// directory no pane held would have been reviewed against the archive
+    /// and applied against whatever the pane happened to be showing -- which
+    /// is the class of bug that reported success while writing to the wrong
+    /// side twice in phase 6.
+    ///
+    /// So: the left pane goes to the tree the archive recorded, the right
+    /// pane becomes the archive, and the plan is a pull. `exact` is the only
+    /// difference between the two restores -- one flag, not a second path --
+    /// and it is what turns the plan into one that deletes whatever the
+    /// archive does not have.
+    fn restore_archive(&mut self, exact: bool) {
+        let Some(meta) = self.selected_archive().cloned() else {
+            self.status = "nothing to restore".into();
+            return;
+        };
+
+        if !meta.complete {
+            self.status = format!(
+                "{} was never finished; there is no whole tree in it to put back",
+                meta.id
+            );
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        // A live session in the pane the archive needs. Refused rather than
+        // closed on the user's behalf: closing a connection is a decision,
+        // and it already has its own question.
+        if self.panes[1].vfs.has_session() {
+            self.status = match self.keys_for(&[Action::ShowConnections]) {
+                Some(key) => format!(
+                    "a restore opens the archive in the right-hand pane; close the connection \
+                     first ({key})"
+                ),
+                None => "a restore opens the archive in the right-hand pane; close the \
+                         connection first"
+                    .into(),
+            };
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        // The root the archive recorded, not wherever the panes are. A
+        // restore that landed in whatever directory you were browsing is a
+        // footgun with a plan in front of it, and a plan is not a defence
+        // against being pointed at the wrong tree.
+        if !meta.root.is_dir() {
+            self.status = format!(
+                "{} is not there any more; create it before restoring {}",
+                meta.root.display(),
+                meta.id
+            );
+            self.status_kind = StatusKind::Problem;
+            return;
+        }
+
+        let tree = self.archive_store().tree_of(&meta.id);
+        self.panes[0].replace_vfs(Box::new(LocalFs::new()));
+        self.panes[0].navigate_to(meta.root.clone());
+        self.panes[1].replace_vfs(Box::new(LocalFs::new()));
+        self.panes[1].navigate_to(tree);
+        self.sync_browse = false;
+        self.desynced = false;
+        self.focus = 0;
+        self.screen = Screen::Browser;
+
+        let mode = if exact {
+            SyncMode::MirrorPull
+        } else {
+            SyncMode::Pull
+        };
+        self.begin_sync(mode);
+    }
+
     /// Turn watch mode on or off for the local pane's tree.
     fn toggle_watch(&mut self) {
         if self.watcher.is_some() {
@@ -3520,9 +4151,23 @@ impl App {
         };
         let Some(plan) = plan else { return };
 
+        // A restore is a pull in every mechanical sense, and filing it as one
+        // would lose the only fact the log is being asked for: which archive
+        // the tree came back from.
+        //
+        // Read off the plan rather than remembered in a field. A field set
+        // when the restore was planned would still be set after a plan the
+        // user cancelled, and the next ordinary pull would be filed as a
+        // restore from an archive it never touched. The plan's own source
+        // root cannot go stale: it *is* where the files came from.
+        let mode = match self.restored_archive(plan) {
+            Some(id) => format!("restore from {id}"),
+            None => self.plan_mode.label().to_owned(),
+        };
+
         let entry = audit::Entry::from_report(
             chrono::Utc::now(),
-            self.plan_mode.label(),
+            &mode,
             self.transfer_engine,
             &plan.source_root.display().to_string(),
             &plan.dest_root.display().to_string(),
@@ -3703,6 +4348,7 @@ impl App {
                 self.status = format!("{} does not exist on the other side", path.display());
             }
 
+            Pending::DeleteArchive { id } => self.delete_archive(&id),
             Pending::DeleteBookmark { name } => {
                 self.store.remove(&name);
                 // Take the stored password with it, so deleting a connection

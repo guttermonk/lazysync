@@ -78,7 +78,7 @@ fn run_query(cli: &Cli) -> Result<()> {
                         .iter()
                         .map(ToString::to_string)
                         .collect();
-                    println!("  {:<20} {}", action.name(), combos.join(", "));
+                    println!("  {:<22} {}", action.name(), combos.join(", "));
                 }
 
                 // What the mode *cannot* do. An action with no key is silent
@@ -98,7 +98,7 @@ fn run_query(cli: &Cli) -> Result<()> {
                 if !missing.is_empty() {
                     println!("  # unbound in this mode, but bound by default:");
                     for action in missing {
-                        println!("  # {:<18} {}", action.name(), action.describe());
+                        println!("  # {:<20} {}", action.name(), action.describe());
                     }
                 }
                 println!();

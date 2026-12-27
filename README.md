@@ -130,6 +130,8 @@ generated from, so the footers follow your config rather than this page.
 | Browser | `h` `j` `k` `l` navigate · `tab` other pane · `/` search · `space` mark · `o` sort · `c` connections · `?` help · `q` quit |
 | Toggles | `S` synchronized browsing · `u` union view · `.` hidden files |
 | Sync | `sp` push · `sl` pull · `sm` mirror push · `sb` bisync · `ss` profile · `sw` watch · `sL` audit log |
+| Archives | `sa` archive this tree · `sA` the archive list |
+| In the archive list | `enter` restore · `X` restore exactly (deletes) · `r` note · `dd` delete |
 | Files | `e` edit · `a` new file · `A` new directory · `r` rename · `dd` delete · `p` permissions |
 | On a file | `enter` default sync · `shift+enter` or `gx` open externally |
 
@@ -476,6 +478,71 @@ and rows read `same size, times not kept`. Comparing timestamps there would
 call the whole tree changed on every run; size alone lets a same-size edit
 slip through. `compare.method = "checksum"` is not yet an answer, since
 nothing hashes anything.
+
+### Archives
+
+An **archive** is a tree as it was at a moment, with a note saying why. `sa`
+takes one of the focused pane's tree and asks for the note; `sA` lists what is
+kept.
+
+It is a third thing, and the word is doing work, because lazysync already has
+two that sound like it:
+
+| Word | What it is | Lifetime | Restorable |
+| --- | --- | --- | --- |
+| backup | what one plan displaced (`safety.backup_dir`) | until the next run over that tree | by hand, out of the directory |
+| snapshot | what both sides of a bisync last agreed on | until the next bisync | no — it is not file content |
+| archive | a tree at a moment, annotated | until you delete it | yes, through the confirmation window |
+
+And none of the four sync keys is this either: `sp`, `sl`, `sm` and `sb` all
+move one tree toward another tree.
+
+In the list, `enter` plans a restore, `X` plans one that also deletes, `r`
+corrects the note and `dd` removes the archive. The note is editable on
+purpose — encoding it in a directory name, which is what you do without this,
+makes a typo a rename.
+
+**Both restores are plans**, so they land in the confirmation window with
+every overwrite shown against both sides' size and mtime, a destination newer
+than the archive in red, `safety`'s refusals in force and deletions going to
+`backup_dir`. `enter` overwrites and deletes nothing; `X` makes the tree
+*identical* to the archive, deletions included, which is why it is a capital.
+A restore opens the archive in the right-hand pane and moves the left one to
+the tree the archive recorded — not to wherever you were browsing — so both
+sides of what is about to happen are on screen.
+
+**Unchanged files are hardlinked to the previous archive**, so thirteen
+archives of one site cost one tree plus the differences, and a file that never
+changes costs one inode for ever. Three things follow, and all three are
+stated rather than left to be discovered:
+
+- The granularity is a file. A 200 MB video with one byte changed costs 200 MB
+  again.
+- `archive.dir` and the tree must share a filesystem. Across mounts the link
+  fails and the archive costs a full copy; lazysync says so at the time and
+  records it in the archive, because silently not deduplicating is the one
+  failure this feature would hide.
+- A shared file is the same file in every archive holding it, so anything that
+  writes one *in place* writes it in all of them. lazysync's own writes rename
+  rather than overwrite, which breaks the link instead of following it.
+  `archive.read_only` takes the write bits off every copy and is **off by
+  default**: a restore preserves the mode it reads, so archiving with it on
+  returns a tree of `0444` files — recovered and uneditable.
+
+Archives live under `$XDG_DATA_HOME/lazysync/archives`, one directory each,
+holding `meta.json` and a `tree/`. **The note is inside the archive**, which
+is the whole of why deleting one cannot strand it: there is no index to
+rewrite and no sidecar to orphan. Creating and deleting an archive are both
+recorded in the audit log, and a restore is recorded as `restore from <id>`
+rather than as the pull it mechanically is.
+
+An archive that was stopped part way is marked `INCOMPLETE` and cannot be
+restored. Half a tree is not a smaller archive, and offering it as a restore
+point would invite restoring it over a whole one.
+
+Remote panes are refused for now, by name: the store is local, so archiving an
+`sftp` tree means downloading all of it on every archive. Pull first, then
+archive the copy.
 
 ## Browsing
 

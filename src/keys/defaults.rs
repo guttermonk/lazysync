@@ -27,6 +27,7 @@ pub fn for_mode(mode: Mode) -> Keymap {
         Mode::Help => help(),
         Mode::Queue => queue(),
         Mode::Log => log(),
+        Mode::Archives => archives(),
     }
 }
 
@@ -165,6 +166,15 @@ fn browser() -> Keymap {
         // The audit log. Under `s` with the rest of the sync commands,
         // because what it shows is which syncs ran.
         (Action::ShowLog, chord("sL")),
+        // Archives, under the same prefix. An archive is not a sync -- it
+        // preserves a moment rather than moving one tree toward another --
+        // but `s` is where the commands that act on a whole tree live, which
+        // is the same reasoning that put the audit log here, and a new prefix
+        // letter would either collide with a single key or have no mnemonic
+        // at all. `sa` takes one; `sA` opens the list, capitalised the way
+        // `a`/`A` already pair in this map.
+        (Action::TakeArchive, chord("sa")),
+        (Action::ShowArchives, chord("sA")),
         // Back to the connection list, which Esc drops out of. `c` for
         // connections: free in this mode, and not under the `s` prefix
         // because this is navigation, not a sync command.
@@ -349,6 +359,41 @@ fn queue() -> Keymap {
         (Action::Cancel, n(Key::Esc)),
         (Action::Cancel, ctrl('c')),
         (Action::Help, c('?')),
+    ]);
+    Keymap(bindings)
+}
+
+/// The archive list.
+///
+/// Shaped like `[keys.bookmarks]`, which is the other list of saved things
+/// you open, rename and delete: Enter and `l` act on the row, `r` edits its
+/// text, `dd` removes it. The one addition is the second restore.
+fn archives() -> Keymap {
+    let mut bindings = motions();
+    bindings.extend([
+        // The additive restore leads, on the keys that open things
+        // everywhere else. It overwrites and it deletes nothing, so it is the
+        // one that can be reached without thinking.
+        (Action::RestoreArchive, n(Key::Enter)),
+        (Action::RestoreArchive, c('l')),
+        // The deleting one is a capital, for the reason the conflict keys are
+        // capitals: reverting a tree *exactly* removes whatever was added
+        // since, and it must not be reachable while the fingers are on the
+        // motion keys. `X` rather than `R`, which reads as "remote" after the
+        // confirmation window.
+        (Action::RestoreArchiveExactly, c('X')),
+        (Action::EditNote, c('r')),
+        // A chord for the destructive one, matching this map's two
+        // neighbours: `dd` is delete in the browser and in the bookmark list,
+        // and a single `d` beside `r` is how you destroy the archive whose
+        // note you meant to fix.
+        (Action::DeleteArchive, chord("dd")),
+        (Action::Refresh, ctrl('r')),
+        (Action::Help, c('?')),
+        (Action::Cancel, n(Key::Esc)),
+        (Action::Cancel, ctrl('c')),
+        (Action::Quit, c('q')),
+        (Action::Quit, chord("ZZ")),
     ]);
     Keymap(bindings)
 }

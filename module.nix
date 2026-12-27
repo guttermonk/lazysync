@@ -8,6 +8,13 @@
 #                   `e` edits one, `dd` deletes one. Owning it declaratively
 #                   means those keys have nowhere to write.
 #
+# Archives are a third case and need no option at all. They are written under
+# the *data* directory ($XDG_DATA_HOME/lazysync/archives), keyed by the tree
+# they are a copy of, and nothing about them lives in a bookmark -- so the
+# feature works unchanged for anyone whose bookmarks.toml points at the
+# read-only store. Point `settings.archive.dir` somewhere else if the default
+# is not where you want gigabytes going.
+#
 # So `settings` is the normal way to use this module, and `bookmarks` is
 # offered but off by default, with the trade stated at its option. Pretending
 # both are equally safe would be the easy documentation and the wrong one.
@@ -64,6 +71,7 @@ in
             on_missing = "ghost";
           };
           compare.mtime_tolerance_secs = 2;
+          archive.dir = "/mnt/keep/lazysync-archives";
           safety.max_delete_fraction = 0.25;
           keys.browser.extra = [
             [ "ToggleSyncBrowse" "S" ]

@@ -328,6 +328,86 @@ confirm_outside_root = true
 # displaced copy.
 conflict_suffix = ".lazysync-conflict"
 
+# ─── Archives ────────────────────────────────────────────────────────────────
+
+# An archive is a tree as it was at a moment, with a note saying why. `sa` in
+# the browser takes one of the focused pane's tree and asks for the note; `sA`
+# lists them.
+#
+# It is a third thing, and the word matters because the other two are already
+# spoken for:
+#
+#   backup    what one plan displaced -- `safety.backup_dir` above. Scoped to a
+#             single run, and replaced by the next one over the same tree.
+#   snapshot  what both sides of a bisync last agreed on. Not file content at
+#             all: it is how the planner tells "created there" from "deleted
+#             here", and there is nothing in it to restore.
+#   archive   kept until you delete it, annotated, and restorable through the
+#             ordinary confirmation window.
+#
+# None of the four sync modes is this either: `sp`, `sl`, `sm` and `sb` all
+# move one tree toward another tree. An archive preserves a moment.
+
+[archive]
+# Where archives are kept. Empty means $XDG_DATA_HOME/lazysync/archives --
+# under the *data* directory rather than the state directory that holds the
+# audit log and the bisync snapshots, because those are bookkeeping lazysync
+# can rebuild and these are copies of your trees.
+#
+# It must not be inside a tree you archive. An archive of a directory
+# containing the archives would copy every earlier one into the newest, double
+# on every run, and then be synced by the next mirror. lazysync refuses that
+# rather than producing it.
+dir = ""
+
+# Hardlink files that have not changed since the newest complete archive of the
+# same tree, instead of writing them again. Thirteen archives of one site then
+# cost one tree plus the differences.
+#
+# What it costs, since neither half is obvious:
+#
+#   - File granularity. A 200 MB file with one byte changed costs 200 MB again.
+#   - One filesystem. `dir` and the tree have to share a mount; across mounts
+#     the link fails and the archive costs a full copy. lazysync says so on the
+#     status line and records it in the archive, rather than leaving you to
+#     infer it from a disk filling up.
+#   - A shared inode is shared. Anything that writes an archived file *in
+#     place* writes it in every archive holding that file. `read_only` below
+#     addresses that, and is off by default for a reason worth reading.
+#
+# Turn it off and every archive is an independent tree: slower, larger, and
+# immune to that last point.
+dedup = true
+
+# Drop the write bits on archived files once they are written.
+#
+# Off, and it was on until the restore was measured. A shared file is the same
+# file in every archive that holds it, so an editor saving in place would
+# rewrite history in all of them -- a real hazard, and why this option is here
+# at all. But a restore preserves the mode it reads, as every sync does, so
+# archiving with this on and restoring hands back a tree of 0444 files: the
+# site is recovered and cannot be edited until you chmod it. That is a
+# certainty; the hazard needs an in-place editor pointed at the archive.
+#
+# Worth turning on where the store is somewhere other people can reach.
+# Deleting an archive works either way -- that needs write permission on the
+# directory, which is left alone.
+read_only = false
+
+# gitignore-syntax patterns to leave out of archives.
+#
+# Deliberately separate from a sync profile's `exclude`, and empty rather than
+# inherited from one: a sync excludes what the other side should not receive,
+# an archive excludes what is not worth keeping, and those are different
+# questions. The `node_modules` you would never upload may be exactly what
+# makes a two-year-old archive runnable.
+exclude = []
+
+# There is no retention setting. Nothing prunes archives on a timer or a count:
+# the list shows what the store costs, and deleting one is `dd` there. A
+# setting that deleted your archives while you were not looking is not the
+# first thing this feature should have.
+
 # ─── Confirmation window ─────────────────────────────────────────────────────
 
 [confirm]

@@ -42,7 +42,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &App, area: Rect) {
     // kept saying `sp push` while you were already halfway through typing it.
     let (text, style) = match completions(app, keymap) {
         Some(offer) => (
-            hint::fitted_pairs(&offer, width),
+            // The way out is handed over separately rather than pushed onto
+            // the list, so that a long list of continuations cannot be what
+            // truncates it away.
+            hint::fitted_pairs_with_exit(
+                &offer,
+                hint::key_for(keymap, Action::Cancel).map(|key| (key, "back")),
+                width,
+            ),
             Style::default().fg(app.palette.accent),
         ),
         None => (
@@ -64,7 +71,7 @@ fn completions(app: &App, keymap: &crate::keys::Keymap) -> Option<Vec<(String, &
         return None;
     }
 
-    let mut offer: Vec<(String, &'static str)> = keymap
+    let offer: Vec<(String, &'static str)> = keymap
         .completions(&app.pending_keys)
         .into_iter()
         .map(|(action, combo)| (combo.to_string(), action.label()))
@@ -74,14 +81,12 @@ fn completions(app: &App, keymap: &crate::keys::Keymap) -> Option<Vec<(String, &
         return None;
     }
 
-    // The way out, last. A chord you did not mean to start is the other half
-    // of being shown one in progress, and the key that ends it is whatever
-    // this mode cancels with -- so this reads `esc back` or `ctrl+c back`
-    // depending on the keymap, and is left out entirely if Cancel is unbound.
-    if let Some(key) = hint::key_for(keymap, Action::Cancel) {
-        offer.push((key, "back"));
-    }
-
+    // The way out is *not* appended here. A chord you did not mean to start
+    // is the other half of being shown one in progress, so that hint cannot
+    // be allowed to fall off the end of a full bar -- `draw` reserves it with
+    // `fitted_pairs_with_exit` instead. It still reads `esc back` or
+    // `ctrl+c back` depending on the keymap, and is still absent when Cancel
+    // is unbound.
     Some(offer)
 }
 
@@ -126,6 +131,11 @@ fn items(app: &App) -> Vec<(Action, &'static str)> {
     // it is advertising a dead end. Unbound, it drops out anyway -- `hint`
     // omits what the keymap does not bind -- so this covers the other half,
     // where the key exists and the command behind it does not.
+    // The archive keys are deliberately not here. This bar is at its width
+    // budget -- the comment below is about hints already falling off a
+    // 200-column terminal -- and `sa`/`sA` are both under the `s` prefix,
+    // where pressing `s` lists them in full. A hint that costs a sync key its
+    // place is a bad trade at any width.
     let browse: Vec<(Action, &'static str)> = [
         (Action::ShowConnections, "connections"),
         (Action::ToggleSyncBrowse, "sync-browse"),

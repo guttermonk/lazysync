@@ -42,11 +42,13 @@ pub enum Mode {
     Queue,
     /// The transfer log viewer.
     Log,
+    /// The archive list: the kept copies of a tree, with their notes.
+    Archives,
 }
 
 impl Mode {
     /// Every mode, in the order `lazysync keys` prints them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Bookmarks,
         Self::Browser,
         Self::Confirm,
@@ -56,6 +58,7 @@ impl Mode {
         Self::Help,
         Self::Queue,
         Self::Log,
+        Self::Archives,
     ];
 
     /// The name used in config (`[keys.browser]`) and on the CLI.
@@ -70,6 +73,7 @@ impl Mode {
             Self::Help => "help",
             Self::Queue => "queue",
             Self::Log => "log",
+            Self::Archives => "archives",
         }
     }
 
@@ -177,6 +181,18 @@ pub enum Action {
     ToggleWatch,
     /// Open the audit log: what previous runs actually did.
     ShowLog,
+    /// Archive this pane's tree, with a note saying why.
+    TakeArchive,
+    /// Open the archive list.
+    ShowArchives,
+    /// Plan putting this archive back, without deleting anything.
+    RestoreArchive,
+    /// Plan putting this archive back exactly, deletions included.
+    RestoreArchiveExactly,
+    /// Correct the note on this archive.
+    EditNote,
+    /// Delete this archive, and its note with it.
+    DeleteArchive,
     /// Go back to the connection list.
     ///
     /// Esc on the connection list drops to the browser, and before this
@@ -327,6 +343,16 @@ impl Action {
             Self::TogglePause => "Pause or resume the transfer",
             Self::ToggleWatch => "Watch and sync on change (needs a profile)",
             Self::ShowLog => "Show the audit log",
+            Self::TakeArchive => "Archive this pane's tree, with a note",
+            Self::ShowArchives => "Show the archives of every tree",
+            Self::RestoreArchive => "Plan a restore; overwrites, deletes nothing",
+            // The one archive key that removes files, so the description is
+            // where the verb has to appear -- the same call `sm` made.
+            Self::RestoreArchiveExactly => {
+                "Plan a restore that also DELETES what the archive lacks"
+            }
+            Self::EditNote => "Correct this archive's note",
+            Self::DeleteArchive => "Delete this archive and its note",
             Self::ShowConnections => "Back to the connection list",
 
             Self::NewFile => "Create an empty file",
@@ -420,6 +446,12 @@ impl Action {
             Self::TogglePause => "pause",
             Self::ToggleWatch => "watch",
             Self::ShowLog => "log",
+            Self::TakeArchive => "archive",
+            Self::ShowArchives => "archives",
+            Self::RestoreArchive => "restore",
+            Self::RestoreArchiveExactly => "restore exactly",
+            Self::EditNote => "edit note",
+            Self::DeleteArchive => "delete",
             Self::ShowConnections => "connections",
 
             Self::NewFile => "new file",
@@ -499,6 +531,13 @@ impl Action {
             | Self::TogglePause
             | Self::ToggleWatch
             | Self::ShowLog => "Sync",
+
+            Self::TakeArchive
+            | Self::ShowArchives
+            | Self::RestoreArchive
+            | Self::RestoreArchiveExactly
+            | Self::EditNote
+            | Self::DeleteArchive => "Archives",
 
             Self::NewFile
             | Self::NewDir

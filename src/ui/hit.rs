@@ -31,6 +31,8 @@ pub enum Target {
     PlanEntry(usize),
     /// A run in the audit log.
     LogEntry(usize),
+    /// A kept copy in the archive list.
+    ArchiveEntry(usize),
     /// A button of the yes/no dialog.
     Answer(Answer),
     /// The help overlay's text, which scrolls but has nothing to select.
