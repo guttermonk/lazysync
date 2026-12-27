@@ -56,7 +56,7 @@ pub fn draw(
         .map(|(index, field)| {
             let focused = index == form.cursor;
             let relevant = form.is_relevant(field.id);
-            row(field, focused, relevant, palette)
+            row(field, form.label(field.id), focused, relevant, palette)
         })
         .collect();
 
@@ -70,8 +70,11 @@ pub fn draw(
     draw_footer(frame, form, palette, app.keymaps.get(Mode::Form), footer);
 }
 
+/// `label` comes from the form rather than the field, because `local`
+/// renames two of the rows -- see [`ConnectionForm::label`].
 fn row<'a>(
     field: &super::form::Field,
+    label: &str,
     focused: bool,
     relevant: bool,
     palette: &Palette,
@@ -88,7 +91,7 @@ fn row<'a>(
         Style::default().fg(palette.ghost)
     };
 
-    let text = value_text(field);
+    let text = field.value.as_text().to_owned();
     let is_empty = text.is_empty();
 
     let value_style = if !relevant {
@@ -116,7 +119,7 @@ fn row<'a>(
 
     let mut spans = vec![
         Span::styled(if focused { "  > " } else { "    " }, label_style),
-        Span::styled(format!("{:<18}", field.label), label_style),
+        Span::styled(format!("{label:<18}"), label_style),
     ];
 
     // The caret, only on an editable field: showing one on a choice would
@@ -168,15 +171,6 @@ fn row<'a>(
     Line::from(spans)
 }
 
-fn value_text(field: &super::form::Field) -> String {
-    match &field.value {
-        Value::Text(text) => text.as_str().to_owned(),
-        Value::Choice { options, selected } => options.get(*selected).cloned().unwrap_or_default(),
-        Value::Flag(true) => "yes".into(),
-        Value::Flag(false) => "no".into(),
-    }
-}
-
 fn draw_footer(
     frame: &mut Frame<'_>,
     form: &ConnectionForm,
@@ -189,7 +183,7 @@ fn draw_footer(
     // The hint for the focused field, which is where the explanation of each
     // option lives rather than in a manual.
     lines.push(Line::from(Span::styled(
-        format!("  {}", form.focused().hint),
+        format!("  {}", form.hint(form.focused().id)),
         Style::default().fg(palette.dim),
     )));
 
@@ -276,6 +270,7 @@ mod tests {
 
         row(
             &field,
+            field.label,
             true,
             true,
             &crate::config::Theme::default().palette().unwrap(),
@@ -324,14 +319,38 @@ mod tests {
 
     /// Every row has to render without panicking at a realistic width,
     /// including the dimmed-irrelevant and empty-placeholder paths.
+    ///
+    /// Both protocol shapes, because `local` dims a different set of rows and
+    /// renames two of them.
     #[test]
     fn every_row_renders() {
         let palette = crate::config::Theme::default().palette().unwrap();
-        let form = ConnectionForm::new(false);
 
-        for (index, field) in form.fields.iter().enumerate() {
-            let line = row(field, index == 0, form.is_relevant(field.id), &palette);
-            assert!(!line.spans.is_empty(), "{:?} rendered nothing", field.id);
+        for scheme in ["sftp", "local"] {
+            let mut form = ConnectionForm::new(false);
+            form.cursor = form
+                .fields
+                .iter()
+                .position(|f| f.id == FieldId::Protocol)
+                .unwrap();
+            while form.focused().value.as_text() != scheme {
+                form.cycle(true);
+            }
+
+            for (index, field) in form.fields.iter().enumerate() {
+                let line = row(
+                    field,
+                    form.label(field.id),
+                    index == form.cursor,
+                    form.is_relevant(field.id),
+                    &palette,
+                );
+                assert!(
+                    !line.spans.is_empty(),
+                    "{:?} rendered nothing over {scheme}",
+                    field.id
+                );
+            }
         }
     }
 }

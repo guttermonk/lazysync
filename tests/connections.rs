@@ -99,16 +99,12 @@ impl Harness {
     }
 
     /// Move the form cursor onto a labelled field and type into it.
+    ///
+    /// Matched against the label *as drawn*, which the protocol can change:
+    /// a local pair's two paths are captioned `Left path` and `Right path`,
+    /// because neither of them is remote.
     fn fill(&mut self, label: &str, text: &str) {
-        let index = self
-            .app
-            .form
-            .as_ref()
-            .expect("a form should be open")
-            .fields
-            .iter()
-            .position(|f| f.label == label)
-            .unwrap_or_else(|| panic!("no field labelled {label:?}"));
+        let index = self.field_at(label);
 
         // Tab down from the top, so the movement goes through the keymap.
         //
@@ -129,6 +125,31 @@ impl Harness {
             "{label:?} could not be reached by tabbing -- is it dimmed for this auth method?"
         );
         self.press(text);
+    }
+
+    fn field_at(&self, label: &str) -> usize {
+        let form = self.app.form.as_ref().expect("a form should be open");
+        form.fields
+            .iter()
+            .position(|f| form.label(f.id) == label)
+            .unwrap_or_else(|| panic!("no field labelled {label:?}"))
+    }
+
+    /// Cycle a choice field to a value, with the key that does it.
+    fn choose(&mut self, label: &str, value: &str) {
+        self.app
+            .form
+            .as_mut()
+            .expect("a form should be open")
+            .cursor = self.field_at(label);
+
+        for _ in 0..16 {
+            if self.app.form.as_ref().unwrap().focused().value.as_text() == value {
+                return;
+            }
+            self.right();
+        }
+        panic!("{label:?} has no option named {value:?}");
     }
 
     /// What is on disk, which is what matters for a store that is written
@@ -239,6 +260,78 @@ fn opening_the_local_entry_gives_two_local_panes() {
         "two panes that start in the same place must not be coupled, or the \
          second pane is a mirror you cannot steer"
     );
+}
+
+/// The built-in row always opens at `$HOME`, so a pair of directories you
+/// sync regularly -- a sandbox against the site it publishes to -- has to be
+/// saveable under a name like any other connection.
+#[test]
+fn a_local_connection_can_be_created_and_opened() {
+    let trees = tempfile::tempdir().unwrap();
+    let sandbox = trees.path().join("sandbox");
+    let live = trees.path().join("www");
+    fs::create_dir_all(&sandbox).unwrap();
+    fs::create_dir_all(&live).unwrap();
+
+    let mut h = Harness::new(&[]);
+
+    h.press("n");
+    h.choose("Protocol", "local");
+    h.fill("Name", "publish");
+    // Captioned for what they are once the protocol is local: two directories
+    // on this machine, neither of them remote.
+    h.fill("Left path", sandbox.to_str().unwrap());
+    h.fill("Right path", live.to_str().unwrap());
+
+    // There is no server, so the rows that say how to reach one are inert.
+    let form = h.app.form.as_ref().unwrap();
+    for label in ["Host", "Port", "Username", "Auth"] {
+        let field = form.fields.iter().find(|f| f.label == label).unwrap();
+        assert!(
+            !form.is_relevant(field.id),
+            "{label} has no meaning for a local pair"
+        );
+    }
+
+    h.enter();
+    assert_eq!(h.app.screen, Screen::Bookmarks, "{}", h.app.status);
+
+    let saved = h.saved();
+    let bookmark = saved.get("publish").expect("it should be on disk");
+    assert_eq!(bookmark.protocol, Protocol::Local);
+    assert_eq!(bookmark.host, "", "a local pair has no host to store");
+    assert_eq!(bookmark.local_path.as_deref(), Some(sandbox.as_path()));
+    assert_eq!(bookmark.remote_path.as_deref(), Some(live.as_path()));
+
+    // And opening it needs no credential, no host key and no network.
+    h.enter();
+    assert_eq!(h.app.screen, Screen::Browser, "{}", h.app.status);
+    for pane in &h.app.panes {
+        assert_eq!(pane.vfs.scheme(), "local");
+    }
+    assert_eq!(h.app.panes[0].path(), sandbox.as_path());
+    assert_eq!(h.app.panes[1].path(), live.as_path());
+}
+
+/// The built-in entry is put back under that name after every load, so a
+/// saved one would vanish on the next launch rather than shadow it. The form
+/// says so instead of reporting a save that does not survive.
+#[test]
+fn the_form_refuses_the_built_in_name() {
+    let mut h = Harness::new(&[]);
+
+    h.press("n");
+    h.choose("Protocol", "local");
+    h.fill("Name", Bookmark::LOCAL_TRANSFER);
+    h.enter();
+
+    assert_eq!(h.app.screen, Screen::Form, "it must not appear to save");
+    assert!(
+        h.app.status.contains(Bookmark::LOCAL_TRANSFER),
+        "{}",
+        h.app.status
+    );
+    assert!(h.saved().bookmarks.is_empty());
 }
 
 #[test]

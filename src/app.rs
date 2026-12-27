@@ -1484,7 +1484,14 @@ impl App {
         self.status.clear();
     }
 
-    /// Open the built-in local entry: two panes, both on this machine.
+    /// Open a local pair: two panes, both on this machine.
+    ///
+    /// Two kinds of entry arrive here. The built-in `Local transfer` row
+    /// names neither side, so both panes start at `$HOME` and the screen is
+    /// somewhere to *choose* from. A saved `local` bookmark names one or both
+    /// -- `~/site/sandbox` against `~/site/www` -- and is already pointed at
+    /// what it syncs. The difference is in the paths, so the only thing it
+    /// changes below is what the status line can honestly say.
     ///
     /// Shares nothing with `finish_open` deliberately. That function's job is
     /// the aftermath of a *connection* -- storing a password that worked,
@@ -1496,19 +1503,23 @@ impl App {
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
         let left = bookmark.local_path.clone().unwrap_or_else(|| home.clone());
         let right = bookmark.remote_path.clone().unwrap_or(home);
+        // Whether the entry says what it syncs, or only that it is local.
+        let both_sides_named = bookmark.local_path.is_some() && bookmark.remote_path.is_some();
 
         self.panes[0] = Pane::new(Box::new(LocalFs::new()), left, &self.config);
         self.panes[1] = Pane::new(Box::new(LocalFs::new()), right, &self.config);
 
         self.active_profile = bookmark.sync_profile.clone();
         self.default_sync = bookmark.default_sync;
-        // Not `|| config.sync_browse.enabled`, unlike a real connection. Two
-        // panes that both start at home are already in step, so coupling them
-        // means every move happens twice and the second pane becomes a mirror
-        // you cannot steer -- the opposite of what you opened a two-pane
-        // browser for. Turn it on with the key once the panes are where you
-        // want them.
-        self.sync_browse = bookmark.sync_browse;
+        // `config.sync_browse.enabled` applies only to a bookmark that named
+        // both roots, where this is a pairing of two trees like any other.
+        // Where it did not -- the built-in entry, both panes at `$HOME` --
+        // the two sides are already in step, so coupling them means every
+        // move happens twice and the second pane becomes a mirror you cannot
+        // steer, which is the opposite of what a two-pane browser is for.
+        // Turn it on with the key once the panes are where you want them.
+        self.sync_browse =
+            bookmark.sync_browse || (both_sides_named && self.config.sync_browse.enabled);
         if self.sync_browse {
             sync_browse::anchor_both(&mut self.panes);
         }
@@ -1518,7 +1529,14 @@ impl App {
         self.connecting = None;
         self.host_key = None;
         self.screen = Screen::Browser;
-        self.status = "both panes are local -- pick a directory on each side".into();
+        // An entry that named its two directories has opened them; telling
+        // its owner to pick a directory on each side would be instructions
+        // for a screen they are not looking at.
+        self.status = if both_sides_named {
+            format!("opened {} -- both panes are local", bookmark.name)
+        } else {
+            "both panes are local -- pick a directory on each side".into()
+        };
     }
 
     // ── Connection form ──────────────────────────────────────────────────

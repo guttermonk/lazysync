@@ -53,10 +53,15 @@ pub enum Protocol {
     /// connection list* rather than a mode you fall into by pressing Esc --
     /// see [`crate::bookmarks::Bookmark::local_transfer`].
     ///
-    /// Deliberately absent from [`Protocol::ALL`]: that list is the set a
-    /// user picks between when adding a connection, and "local" is not
-    /// something you add. For the same reason there is no `local://` URL --
-    /// a bare path already means exactly that.
+    /// Deliberately absent from [`Protocol::ALL`], which is the set a
+    /// *connection* can be opened to and the set a URL may name. There is no
+    /// `local://` URL, because a bare path already means exactly that, and
+    /// [`Protocol::from_scheme`] must keep refusing the name.
+    ///
+    /// The connection form offers it anyway, appended to that list rather
+    /// than contained in it -- a pair of directories on this machine is a
+    /// thing worth saving under a name, and the built-in entry can only ever
+    /// open at `$HOME`. See `ConnectionForm::offered`.
     Local,
 }
 

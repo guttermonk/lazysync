@@ -59,7 +59,8 @@ pub enum Value {
 }
 
 impl Value {
-    fn as_text(&self) -> &str {
+    /// What the row shows, whatever kind of value it holds.
+    pub fn as_text(&self) -> &str {
         match self {
             Self::Text(text) => text.as_str(),
             Self::Choice { options, selected } => options.get(*selected).map_or("", String::as_str),
@@ -140,17 +141,53 @@ impl ConnectionForm {
 
     /// The protocols the choice field offers.
     ///
-    /// An insecure one the bookmark *already uses* stays on the list even
-    /// when the setting is off. Dropping it would leave the field showing
-    /// `sftp` over a bookmark that says `ftp`, and saving would then rewrite
-    /// the protocol to something nobody chose -- a silent edit, made by a
-    /// safety setting, to the one field it is supposed to be strict about.
-    /// It is shown, it can be changed, and opening it is still refused.
+    /// **Every protocol is reachable from here**, which is the invariant the
+    /// rest of the form rests on: `from_bookmark` looks the current one up in
+    /// this list, so a protocol missing from it would be silently rewritten
+    /// to whatever sits at index 0 the moment the form was saved.
+    ///
+    /// Two clauses keep that true. An insecure protocol the bookmark
+    /// *already uses* stays on the list even when the setting is off --
+    /// dropping it would leave the field showing `sftp` over a bookmark that
+    /// says `ftp`, which is a silent edit made by a safety setting to the one
+    /// field it is supposed to be strict about. It is shown, it can be
+    /// changed, and opening it is still refused.
+    ///
+    /// And [`Protocol::Local`] is appended, though it is not in
+    /// [`Protocol::ALL`]. It belongs here for the opposite reason to the
+    /// others: a local pair needs no host and no credential, so there is
+    /// nothing to connect to -- but `~/photos` against a mounted backup drive
+    /// is still a pair of directories worth saving under a name, and the
+    /// built-in `Local transfer` entry can only ever open at `$HOME`. Last,
+    /// not first, matching where that entry sits in the connection list.
     fn offered(allow_insecure: bool, current: Protocol) -> Vec<Protocol> {
         Protocol::ALL
             .into_iter()
+            .chain(std::iter::once(Protocol::Local))
             .filter(|protocol| allow_insecure || !protocol.is_insecure() || *protocol == current)
             .collect()
+    }
+
+    /// The protocol the form is currently set to.
+    ///
+    /// Read back out of the choice field rather than stored, so there is one
+    /// answer rather than two that can disagree. The inverse of
+    /// [`Self::offered`], and *not* [`Protocol::from_scheme`]: that one
+    /// refuses `local` on purpose, because no URL may name it.
+    pub fn protocol(&self) -> Protocol {
+        let scheme = self.text(FieldId::Protocol);
+        Protocol::ALL
+            .into_iter()
+            .chain(std::iter::once(Protocol::Local))
+            .find(|p| p.scheme() == scheme)
+            // The field is built from `offered`, so the name always matches
+            // one of them; `sftp` is the default a new form opens on.
+            .unwrap_or(Protocol::Sftp)
+    }
+
+    /// Whether the form describes a pair of directories on this machine.
+    fn is_local(&self) -> bool {
+        matches!(self.protocol(), Protocol::Local)
     }
 
     fn with_editing(mut self, editing: Option<String>) -> Self {
@@ -202,7 +239,8 @@ impl ConnectionForm {
                     selected: protocol_index,
                 },
                 placeholder: "",
-                hint: "sftp, scp, ftp and ftps work today; s3, smb and webdav do not yet.",
+                hint: "sftp, scp, ftp, ftps, rclone and local work today; s3, smb and webdav \
+                       do not yet.",
             },
             Field {
                 id: FieldId::Host,
@@ -442,12 +480,68 @@ impl ConnectionForm {
             .is_some_and(|f| matches!(f.value, Value::Flag(true)))
     }
 
-    /// Whether a field is relevant given the chosen auth method.
+    /// What a row is called, which the protocol can change.
+    ///
+    /// `local` is the only case, and it is worth the indirection: both of
+    /// this form's paths are then directories on this machine, so a row
+    /// captioned `Remote path` over one of them is the same category error
+    /// the pane captions were fixed for -- a pane that claimed to be remote
+    /// while listing local files.
+    pub fn label(&self, id: FieldId) -> &'static str {
+        match id {
+            FieldId::LocalPath if self.is_local() => "Left path",
+            FieldId::RemotePath if self.is_local() => "Right path",
+            _ => self.field(id).map_or("", |f| f.label),
+        }
+    }
+
+    /// The one-line explanation under the cursor, likewise.
+    pub fn hint(&self, id: FieldId) -> &'static str {
+        match id {
+            FieldId::LocalPath if self.is_local() => {
+                "Opened in the left pane, and matched by zide auto-open."
+            }
+            FieldId::RemotePath if self.is_local() => {
+                "Opened in the right pane. Both sides are on this machine."
+            }
+            // Said here rather than left to the dimming, because "why can I
+            // not type a host" is the question the dimming raises.
+            FieldId::Host | FieldId::Port | FieldId::Username | FieldId::Auth
+                if self.is_local() =>
+            {
+                "A local pair has no host and no credential -- only two paths."
+            }
+            _ => self.field(id).map_or("", |f| f.hint),
+        }
+    }
+
+    fn field(&self, id: FieldId) -> Option<&Field> {
+        self.fields.iter().find(|f| f.id == id)
+    }
+
+    /// Whether a field is relevant given the protocol and the auth method.
     ///
     /// Irrelevant fields are dimmed rather than hidden: a form whose rows move
     /// around as you change a choice above them is disorienting, and the value
     /// is still there if you switch back.
     pub fn is_relevant(&self, id: FieldId) -> bool {
+        // The protocol decides first, and for `local` it decides most of the
+        // form: there is no server, so there is nothing to reach it by. This
+        // is checked before the auth method because the auth *field* is one
+        // of the rows it makes inert, and asking what a dimmed choice is set
+        // to in order to dim something else is how a form contradicts itself.
+        if self.is_local() {
+            return !matches!(
+                id,
+                FieldId::Host
+                    | FieldId::Port
+                    | FieldId::Username
+                    | FieldId::Auth
+                    | FieldId::IdentityFile
+                    | FieldId::RememberPassword
+            );
+        }
+
         let auth = AuthMethod::ALL
             .get(
                 self.fields
@@ -475,14 +569,39 @@ impl ConnectionForm {
         if name.is_empty() {
             return Err("a connection needs a name".into());
         }
+        // `BookmarkStore::add_builtins` drops any saved entry under this name
+        // so the built-in one cannot be shadowed. Refusing it here is what
+        // makes that a rule rather than a disappearance: saving used to
+        // report success and then lose the connection on the next load.
+        if name == Bookmark::LOCAL_TRANSFER {
+            return Err(format!(
+                "{} is the built-in local entry -- pick another name",
+                Bookmark::LOCAL_TRANSFER
+            ));
+        }
+
+        let protocol = self.protocol();
+
+        // A local pair is the one connection with nothing to connect to, so
+        // the fields that say how to reach a server are not merely optional
+        // here -- they are dropped. Keeping a host that the form dimmed and
+        // nothing reads would put a server in `bookmarks.toml` that this
+        // bookmark never contacts.
+        if matches!(protocol, Protocol::Local) {
+            let mut target = Target::new(Protocol::Local, "");
+            // Still read: for a local pair this is the right-hand pane, which
+            // is the whole reason the entry is worth saving.
+            target.remote_path = non_empty(self.text(FieldId::RemotePath)).map(PathBuf::from);
+
+            let mut bookmark = Bookmark::from_target(name, &target);
+            self.apply_common(&mut bookmark);
+            return Ok(bookmark);
+        }
 
         let host = self.text(FieldId::Host).trim();
         if host.is_empty() {
             return Err("a connection needs a host".into());
         }
-
-        let protocol = Protocol::from_scheme(self.text(FieldId::Protocol))
-            .ok_or_else(|| "unknown protocol".to_string())?;
 
         let port = match self.text(FieldId::Port).trim() {
             "" => None,
@@ -512,15 +631,26 @@ impl ConnectionForm {
         target.remote_path = non_empty(self.text(FieldId::RemotePath)).map(PathBuf::from);
 
         let mut bookmark = Bookmark::from_target(name, &target);
+        self.apply_common(&mut bookmark);
+
+        Ok(bookmark)
+    }
+
+    /// Fill in the fields that mean the same thing for every protocol.
+    ///
+    /// Shared by both arms of [`Self::to_bookmark`] rather than duplicated,
+    /// because a field added to one arm and not the other would be a field
+    /// that silently does nothing for `local` -- or for everything else.
+    fn apply_common(&self, bookmark: &mut Bookmark) {
         bookmark.local_path = non_empty(self.text(FieldId::LocalPath)).map(PathBuf::from);
         bookmark.sync_profile = non_empty(self.text(FieldId::SyncProfile));
         // `from_name` returns `None` for "off", which is the same `None` an
         // unset connection has -- so the two states cannot drift apart.
         bookmark.default_sync = SyncMode::from_name(self.text(FieldId::DefaultSync));
         bookmark.sync_browse = self.flag(FieldId::SyncBrowse);
-        bookmark.remember_password = self.flag(FieldId::RememberPassword);
-
-        Ok(bookmark)
+        // Never for a local pair: there is no password to remember, and a
+        // keyring entry nothing will ever read is worse than none.
+        bookmark.remember_password = !self.is_local() && self.flag(FieldId::RememberPassword);
     }
 }
 
@@ -834,9 +964,10 @@ mod tests {
         form.cycle(false);
         assert_eq!(form.focused().value.as_text(), "sftp");
 
-        // Wrapping backwards from the first lands on the last.
+        // Wrapping backwards from the first lands on the last, which is the
+        // one that is not a network.
         form.cycle(false);
-        assert_eq!(form.focused().value.as_text(), "webdav");
+        assert_eq!(form.focused().value.as_text(), "local");
     }
 
     #[test]
@@ -920,6 +1051,186 @@ mod tests {
                 "{:?} has no hint, so the form cannot explain it",
                 field.id
             );
+        }
+    }
+
+    // ── Local connections ────────────────────────────────────────────────
+
+    /// A form set to `local`, as the UI would leave it.
+    fn local_form() -> ConnectionForm {
+        let mut form = ConnectionForm::new(false);
+        choose(&mut form, FieldId::Protocol, "local");
+        form
+    }
+
+    /// The protocol that is not a network still has to be pickable, or a pair
+    /// of directories on this machine can only be saved by hand-editing TOML.
+    #[test]
+    fn local_is_offered_in_the_form_but_still_has_no_url() {
+        let form = ConnectionForm::new(false);
+        let Value::Choice { options, .. } = &form.fields[at(&form, FieldId::Protocol)].value else {
+            panic!("the protocol row is a choice field");
+        };
+        assert!(options.contains(&"local".to_string()), "{options:?}");
+        assert_eq!(
+            options.last().unwrap(),
+            "local",
+            "offered last: {options:?}"
+        );
+
+        // The form offering it must not make `local://` parse.
+        assert_eq!(Protocol::from_scheme("local"), None);
+    }
+
+    /// The case that sent this change: a local pair has no server, so
+    /// demanding a host would make the protocol unsaveable.
+    #[test]
+    fn a_local_connection_needs_no_host() {
+        let mut form = local_form();
+        set(&mut form, FieldId::Name, "Delta Gear publish");
+        set(&mut form, FieldId::LocalPath, "/srv/sandbox");
+        set(&mut form, FieldId::RemotePath, "/srv/www");
+
+        let bookmark = form.to_bookmark().expect("a local pair needs no host");
+        assert_eq!(bookmark.protocol, Protocol::Local);
+        assert_eq!(bookmark.host, "");
+        assert_eq!(bookmark.local_path, Some(PathBuf::from("/srv/sandbox")));
+        assert_eq!(bookmark.remote_path, Some(PathBuf::from("/srv/www")));
+    }
+
+    /// Both paths are what a local bookmark is *for*, so both have to survive
+    /// a save -- `remote_path` is the right-hand pane here, not a server's.
+    #[test]
+    fn a_local_connection_keeps_both_paths_and_drops_the_server_fields() {
+        let mut form = local_form();
+        set(&mut form, FieldId::Name, "publish");
+        set(&mut form, FieldId::LocalPath, "/srv/sandbox");
+        set(&mut form, FieldId::RemotePath, "/srv/www");
+        // Typed while the protocol was still sftp, then dimmed by switching.
+        set(&mut form, FieldId::Host, "box.example.com");
+        set(&mut form, FieldId::Port, "2222");
+        set(&mut form, FieldId::Username, "deploy");
+        choose(&mut form, FieldId::Auth, "password");
+
+        let bookmark = form.to_bookmark().unwrap();
+        assert_eq!(bookmark.host, "", "a dimmed host must not reach the file");
+        assert_eq!(bookmark.port, None);
+        assert_eq!(bookmark.username, None);
+        assert_eq!(bookmark.auth, AuthMethod::default());
+        assert!(
+            !bookmark.remember_password,
+            "there is no password to remember"
+        );
+    }
+
+    /// An invalid port typed under sftp must not block a save once the
+    /// protocol is local, where no port is read at all.
+    #[test]
+    fn a_local_connection_ignores_an_unparsable_port() {
+        let mut form = local_form();
+        set(&mut form, FieldId::Name, "publish");
+        set(&mut form, FieldId::Port, "not-a-port");
+
+        assert!(form.to_bookmark().is_ok());
+    }
+
+    #[test]
+    fn the_server_fields_are_inert_for_a_local_connection() {
+        let form = local_form();
+
+        for id in [
+            FieldId::Host,
+            FieldId::Port,
+            FieldId::Username,
+            FieldId::Auth,
+            FieldId::IdentityFile,
+            FieldId::RememberPassword,
+        ] {
+            assert!(!form.is_relevant(id), "{id:?} has no meaning for local");
+        }
+        for id in [
+            FieldId::Name,
+            FieldId::Protocol,
+            FieldId::RemotePath,
+            FieldId::LocalPath,
+            FieldId::SyncProfile,
+            FieldId::DefaultSync,
+            FieldId::SyncBrowse,
+        ] {
+            assert!(form.is_relevant(id), "{id:?} is still used by local");
+        }
+    }
+
+    /// Dimmed means the cursor steps over it, so `Protocol` has to lead
+    /// straight to the paths rather than through five dead rows.
+    #[test]
+    fn the_cursor_steps_from_the_protocol_to_the_paths() {
+        let mut form = local_form();
+        form.cursor = at(&form, FieldId::Protocol);
+
+        form.move_cursor(1);
+        assert_eq!(form.focused().id, FieldId::RemotePath);
+    }
+
+    /// Two panes of local files must not be captioned `Remote path`: that is
+    /// the category error the pane captions were fixed for.
+    #[test]
+    fn local_renames_the_two_path_rows() {
+        let form = local_form();
+        assert_eq!(form.label(FieldId::LocalPath), "Left path");
+        assert_eq!(form.label(FieldId::RemotePath), "Right path");
+
+        let remote = ConnectionForm::new(false);
+        assert_eq!(remote.label(FieldId::LocalPath), "Local path");
+        assert_eq!(remote.label(FieldId::RemotePath), "Remote path");
+    }
+
+    /// Every row still explains itself under either protocol, including the
+    /// ones `local` dims -- the dimming is what raises the question.
+    #[test]
+    fn every_field_has_a_hint_for_a_local_connection() {
+        let form = local_form();
+        for field in &form.fields {
+            assert!(
+                !form.hint(field.id).is_empty(),
+                "{:?} has no hint over local",
+                field.id
+            );
+        }
+    }
+
+    /// The built-in entry is added by name after every load, so a saved
+    /// bookmark under that name would vanish on the next launch. It is
+    /// refused at the form instead of disappearing after a success message.
+    #[test]
+    fn the_built_in_name_is_refused() {
+        let mut form = local_form();
+        set(&mut form, FieldId::Name, Bookmark::LOCAL_TRANSFER);
+
+        let err = form.to_bookmark().unwrap_err();
+        assert!(err.contains(Bookmark::LOCAL_TRANSFER), "{err}");
+    }
+
+    /// The form must never rewrite the protocol it was opened on. It used to:
+    /// a protocol missing from the offered list fell back to index 0, so
+    /// opening a `local` bookmark and pressing save turned it into sftp.
+    #[test]
+    fn opening_a_bookmark_never_rewrites_its_protocol() {
+        for protocol in Protocol::ALL.into_iter().chain([Protocol::Local]) {
+            for allow_insecure in [false, true] {
+                let mut original =
+                    Bookmark::from_target("entry", &Target::new(protocol, "box.example.com"));
+                if matches!(protocol, Protocol::Local) {
+                    original.host = String::new();
+                }
+
+                let form = ConnectionForm::edit(&original, allow_insecure);
+                assert_eq!(
+                    form.to_bookmark().unwrap().protocol,
+                    protocol,
+                    "{protocol} was rewritten (allow_insecure = {allow_insecure})"
+                );
+            }
         }
     }
 }

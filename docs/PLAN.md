@@ -352,7 +352,11 @@ remember_password = false            # true → keyring entry "lazysync:www-prod
 - **Connection details live only in the add/edit screen** (`n` new, `e` edit).
 - Separate **recents** list (like termscp), with local paths retained.
 - A built-in **Local transfer** row, last in the list, opening two local
-  panes. It cannot be deleted and is never written to `bookmarks.toml`.
+  panes at `$HOME`. It cannot be deleted and is never written to
+  `bookmarks.toml`. `local` is also offered as a protocol in the add/edit
+  form, so a pair of directories you sync often — a sandbox against the site
+  it publishes to — can be saved under a name of its own. Such an entry has
+  no host, port, username or credential, and the form dims those rows.
 - *(not built)* `lazysync import termscp`. Its format carries an encrypted
   password blob, and an importer written against a format that cannot be
   tested here would be guesswork presented as a feature.
@@ -498,7 +502,8 @@ Ranked by how much I think they matter.
    `preserve_mtime` and `preserve_mode` are both always on; the flags that
    would turn them *off* are parsed and not honoured.
 10. **Local↔local and remote↔remote** syncs, not just local↔remote.
-    Local↔local is done, as the built-in `Local transfer` entry.
+    Local↔local is done, as the built-in `Local transfer` entry and as the
+    `local` protocol in the connection form.
     Remote↔remote is **not**: pane 0 is always the local filesystem, and a
     connection opens into pane 1, so there is nowhere to put the second
     session. It needs the pane array to stop encoding which side is which.

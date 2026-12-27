@@ -138,6 +138,15 @@ which opens two local panes — syncing `~/photos` to a mounted backup drive
 needs no server. It cannot be deleted and is never written to your
 `bookmarks.toml`.
 
+That entry opens both panes at `$HOME`, so a pair you sync often is worth
+saving instead: `n`, then cycle **Protocol** to `local` and fill in the two
+paths. The rows that say how to reach a server — host, port, username, auth,
+key file — are dimmed and skipped, because there is nothing to reach, and the
+path rows are captioned `Left path` and `Right path` rather than claiming one
+side is remote. It behaves like any other bookmark from there: a sync profile,
+`Enter syncs`, synchronized browsing, and zide auto-open all work, and the
+name `Local transfer` is refused because the built-in one owns it.
+
 Each pane is labelled with the backend it is actually showing — `local`,
 `sftp`, `ftp`, `rclone` — so a pane never claims to be somewhere it isn't.
 
