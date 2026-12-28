@@ -118,7 +118,7 @@ pub enum PromptKind {
     /// you are archiving at all, and it is already in your head at the
     /// moment you press the key. An archive whose note is "I will fill that
     /// in later" is the folder-name practice this feature replaces.
-    ArchiveNote { root: String },
+    ArchiveNote { pane: usize, root: String },
     /// A correction to an archive's note, pre-filled with the old one.
     ///
     /// Carries the store as well as the id, because the two together are
@@ -137,7 +137,12 @@ impl PromptKind {
             Self::NewDir => "new directory: ".into(),
             Self::Rename { from } => format!("rename {from} to: "),
             Self::Chmod { name } => format!("mode for {name}: "),
-            Self::ArchiveNote { root } => format!("note for the archive of {root}: "),
+            // Short, because these are drawn in a box whose title and
+            // subject line already say what is being named. The label is
+            // what a status line would have shown, and is kept only so that
+            // a keymap which somehow reaches one outside the archive screen
+            // still asks a sensible question.
+            Self::ArchiveNote { .. } => "note: ".into(),
             Self::EditArchiveNote { .. } => "note: ".into(),
         }
     }
@@ -157,8 +162,8 @@ impl PromptKind {
             Self::NewDir => "new directory",
             Self::Rename { .. } => "rename",
             Self::Chmod { .. } => "permissions",
-            Self::ArchiveNote { .. } => "archive",
-            Self::EditArchiveNote { .. } => "note",
+            Self::ArchiveNote { .. } => "what is this archive for?",
+            Self::EditArchiveNote { .. } => "what is this archive for?",
         }
     }
 
@@ -172,7 +177,7 @@ impl PromptKind {
             Self::Password { bookmark } => Some(bookmark),
             Self::Rename { from } => Some(from),
             Self::Chmod { name } => Some(name),
-            Self::ArchiveNote { root } => Some(root),
+            Self::ArchiveNote { root, .. } => Some(root),
             Self::EditArchiveNote { id, .. } => Some(id),
         }
     }
@@ -185,6 +190,15 @@ impl PromptKind {
     /// masking is one that has stopped the application to ask.
     pub const fn is_secret(&self) -> bool {
         matches!(self, Self::Password { .. })
+    }
+
+    /// Whether this is an archive note, which the archive screen draws
+    /// itself rather than leaving to the status line.
+    pub const fn is_note(&self) -> bool {
+        matches!(
+            self,
+            Self::ArchiveNote { .. } | Self::EditArchiveNote { .. }
+        )
     }
 }
 
@@ -1950,7 +1964,9 @@ impl App {
                     // moment -- immediately before the risky change the
                     // archive is being taken against. The list says
                     // `(no note)`, and the note key fixes it later.
-                    PromptKind::ArchiveNote { .. } => self.begin_archive(input.trim()),
+                    PromptKind::ArchiveNote { pane, root } => {
+                        self.begin_archive(pane, PathBuf::from(root), input.trim());
+                    }
                     PromptKind::EditArchiveNote { store, id } => {
                         self.set_archive_note(&store, &id, input.trim());
                     }
@@ -1963,6 +1979,13 @@ impl App {
                     self.host_key = None;
                     self.status = "cancelled".into();
                 } else {
+                    // Asking for a new note is what opened this screen, so
+                    // declining to answer closes it again. A *correction* was
+                    // asked for from the list, which is where cancelling it
+                    // leaves you.
+                    if matches!(kind, PromptKind::ArchiveNote { .. }) {
+                        self.screen = Screen::Browser;
+                    }
                     self.status.clear();
                 }
             }
@@ -3381,18 +3404,29 @@ impl App {
             return;
         }
 
+        // The archive screen comes up *with* the question, rather than the
+        // question being asked over the browser. A note is prose about which
+        // copy this is, and the thing that makes it easy to write is the
+        // notes already on the list -- see `ui::archives`. It also gives the
+        // box the width of the terminal, which a status line could not.
+        self.open_archives();
         self.overlay = Overlay::Prompt(Prompt {
             kind: PromptKind::ArchiveNote {
+                pane,
                 root: root.display().to_string(),
             },
             input: TextInput::new(""),
         });
+        self.status.clear();
     }
 
     /// Start the copy, once the note has been typed.
-    fn begin_archive(&mut self, note: &str) {
-        let pane = self.focus;
-        let root = self.panes[pane].path().to_path_buf();
+    ///
+    /// `pane` and `root` come from the prompt rather than from the focus,
+    /// because the screen changed while the question was open: what is being
+    /// archived was decided when the key was pressed, and reading it back off
+    /// whatever is focused now would archive something else.
+    fn begin_archive(&mut self, pane: usize, root: PathBuf, note: &str) {
         let store = self.archive_store();
 
         // Rebuilt rather than carried through the prompt, which holds strings
@@ -3574,7 +3608,27 @@ impl App {
             self.status_kind = StatusKind::Problem;
         }
 
+        // The question was asked on this screen, so the answer is shown on
+        // it: the list is re-read and the new archive is put under the
+        // cursor. Being returned to the browser instead would mean taking a
+        // copy and seeing nothing of it but a status line.
+        //
+        // The kind is kept but the line is re-set afterwards, because
+        // `open_archives` writes its own count over the status and the thing
+        // worth reading here is where this archive went.
+        let kind = self.status_kind;
+        if matches!(self.screen, Screen::Archives) {
+            self.open_archives();
+            if let Some(index) = self
+                .archives
+                .iter()
+                .position(|meta| meta.id == done.id && meta.store == done.store)
+            {
+                self.archive_cursor = index;
+            }
+        }
         self.status = line;
+        self.status_kind = kind;
     }
 
     /// The archive a plan is restoring from, if it is restoring from one.

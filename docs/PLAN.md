@@ -765,6 +765,30 @@ unique only within a store -- `unique_id` can only see its own directory -- so
 one tree archived in the same second under two connections produces the same
 name twice. The test that caught it deleted the wrong archive.
 
+**The note outgrew the status line, and moved onto the archive screen.**
+Reported as "there aren't enough characters in the note field", which was
+exactly right: every other prompt is a short label and a short answer, while
+this one's label named the whole root -- `note for the archive of /home/greg/
+Delta Gear/Website/sandbox subdomain` -- and left about forty columns on a
+110-column terminal. `draw_prompt_line` does not scroll either, so the rest of
+a sentence went somewhere it could not be read back from. `sa` now opens the
+archive screen with the question in a full-width box and the existing notes
+listed above it, which is also the better place to be asked: the last note is
+the best guide to the next one. `TextInput::window` follows the caret, so a
+note longer than the box is still readable and correctable.
+
+**And the mtime cutoff had to become a *second* comparison.** The rule that
+stops a same-second edit being shared was written as `mtime < taken`, and it
+failed one integration run in eight on this machine. Linux stamps mtimes from
+the **coarse** clock, which ticks every few milliseconds, while `Utc::now()`
+reads the fine one -- so a file written microseconds *after* an archive began
+can carry an mtime a millisecond *before* it, and an instant comparison then
+calls a changed file unchanged and links it to the previous archive's bytes.
+Truncating both sides to the second compares them at the resolution the
+filesystem is actually offering and fails safe. The test that pins it
+constructs the two clocks' disagreement deliberately rather than waiting to
+lose the race again.
+
 Two smaller findings. The walk shares `Planning` with the sync planner through
 a `Walked` sum type rather than getting a second in-flight struct, because what
 would have been duplicated is the stop key's grace period and the status line

@@ -56,6 +56,43 @@ impl TextInput {
         self.value.chars().count()
     }
 
+    /// The part of the value that fits in `room`, and where the caret is in
+    /// it.
+    ///
+    /// A field narrower than its contents has to show *the part being typed
+    /// in*, which is wherever the caret is. Without this a long value is
+    /// clipped at the right edge and everything after it is invisible --
+    /// typed, stored, and impossible to read back or correct. Reported
+    /// against the archive note, whose prompt label left about forty columns
+    /// for a sentence.
+    ///
+    /// The window is anchored to the caret rather than to the end, so moving
+    /// left into a long value scrolls it back into view instead of leaving
+    /// the cursor somewhere off screen.
+    pub fn window(&self, room: usize) -> (String, usize) {
+        let room = room.max(1);
+        let caret = self.caret_col();
+        // One past the last character, so the block cursor at the end of the
+        // value has a column of its own to sit in.
+        let total = self.char_count() + 1;
+
+        let end = if total <= room {
+            total
+        } else {
+            (caret + 1).max(room).min(total)
+        };
+        let start = end.saturating_sub(room);
+
+        (
+            self.value
+                .chars()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect(),
+            caret - start,
+        )
+    }
+
     /// How many characters sit before the caret.
     ///
     /// Columns, for drawing: a renderer splits the string here, and a byte
@@ -134,6 +171,53 @@ impl From<String> for TextInput {
 
 #[cfg(test)]
 mod tests {
+    /// A value that fits is shown whole, caret where it is.
+    #[test]
+    fn a_short_value_is_its_own_window() {
+        let input = TextInput::new("pre-responsive");
+        let (shown, caret) = input.window(40);
+        assert_eq!(shown, "pre-responsive");
+        assert_eq!(caret, 14, "the caret sits one past the end");
+    }
+
+    /// Typing past the right edge scrolls, rather than hiding what is being
+    /// typed. The tail is what you are looking at while you type.
+    #[test]
+    fn a_long_value_shows_the_end_while_typing() {
+        let input = TextInput::new("a note that is far longer than the field it is in");
+        let (shown, caret) = input.window(10);
+
+        // Nine characters and a column for the block cursor past them, which
+        // is why the window is one wider than the text it shows.
+        assert_eq!(shown.chars().count(), 9);
+        assert!(
+            "a note that is far longer than the field it is in".ends_with(&shown),
+            "the window must be the tail while the caret is at the end: {shown:?}"
+        );
+        assert_eq!(caret, 9, "with the caret just past it: {caret}");
+    }
+
+    /// Moving back into a long value brings that part into view, which is the
+    /// whole reason the window follows the caret instead of the end.
+    #[test]
+    fn the_window_follows_the_caret_backwards() {
+        let mut input = TextInput::new("0123456789abcdef");
+        input.start();
+        let (shown, caret) = input.window(6);
+
+        assert_eq!(shown, "012345");
+        assert_eq!(caret, 0);
+    }
+
+    /// A field with no room at all must not panic, which is what a
+    /// `saturating_sub` away from a slice index is for.
+    #[test]
+    fn a_window_of_nothing_still_answers() {
+        let (shown, caret) = TextInput::new("something").window(0);
+        assert!(shown.chars().count() <= 1, "{shown:?}");
+        assert_eq!(caret, 0);
+    }
+
     use super::*;
 
     /// The complaint this exists for: fixing a typo in the middle of a value

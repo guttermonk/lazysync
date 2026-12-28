@@ -485,6 +485,14 @@ An **archive** is a tree as it was at a moment, with a note saying why. `sa`
 takes one of the focused pane's tree and asks for the note; `sA` lists what is
 kept.
 
+The note is asked for **on the archive screen**, in a box the width of the
+terminal with the existing archives listed above it — because what you called
+the last one is the best guide to what to call this one, and because a status
+line is one row that does not scroll. A note longer than the box scrolls with
+the caret rather than disappearing off the edge. Esc there takes the question
+away and leaves the tree unarchived; the answer leaves you on the list with
+the new archive selected.
+
 It is a third thing, and the word is doing work, because lazysync already has
 two that sound like it:
 

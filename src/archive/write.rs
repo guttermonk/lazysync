@@ -316,10 +316,10 @@ fn copy_file(
 ///
 /// Three things have to hold, and the third is the one that is easy to leave
 /// out: the sizes match, the timestamps match, **and the file was last
-/// written before the base archive was taken**.
+/// written in an earlier second than the one the base archive was taken in**.
 ///
 /// Without that last clause this shares an inode with the wrong bytes. Local
-/// timestamps are compared to the second -- which is what
+/// timestamps compare to the second -- which is what
 /// `Capabilities::mtime_granularity_secs` declares for this filesystem -- so a
 /// file edited in the same second it was archived, to the same length, looks
 /// untouched. The archive would then link to the *previous* archive's copy
@@ -327,11 +327,19 @@ fn copy_file(
 /// the tree. A missed update in a sync is a file that syncs next time; a
 /// missed update here is a copy that claims to be a moment it is not.
 ///
-/// The cutoff closes it, because any write moves the mtime to the time of the
-/// write: a file modified at or after the moment the base archive began
-/// cannot have been in it. It costs an occasional needless copy -- a file
-/// genuinely untouched but stamped within that second -- which is the error
-/// worth having.
+/// **The comparison is by second, not by instant, and that is the subtle
+/// half.** It began as `mtime < taken` and was wrong twice a run on a fast
+/// machine: Linux stamps mtimes from the *coarse* clock, which ticks every
+/// few milliseconds, while `Utc::now()` reads the fine one. A file written
+/// microseconds after an archive began can therefore carry an mtime a
+/// millisecond *before* it, and an instant comparison then calls a file that
+/// changed after the archive one that predates it. Truncating both to the
+/// second is comparing them at the resolution the filesystem is actually
+/// offering, and it fails safe: anything touched in the same second as the
+/// base archive is copied.
+///
+/// It costs an occasional needless copy -- a file genuinely untouched but
+/// stamped within that second -- which is the error worth having.
 ///
 /// Deliberately not a checksum. This runs once per file over a tree that may
 /// be gigabytes, and hashing would make every archive cost a full read of
@@ -351,7 +359,8 @@ fn unchanged(entry: &Entry, base: &Path, taken: DateTime<Utc>) -> bool {
         return false;
     };
 
-    mtime < taken && DateTime::<Utc>::from(modified).timestamp() == mtime.timestamp()
+    mtime.timestamp() < taken.timestamp()
+        && DateTime::<Utc>::from(modified).timestamp() == mtime.timestamp()
 }
 
 #[cfg(test)]
@@ -384,12 +393,31 @@ mod tests {
         }
     }
 
-    /// A base taken "now", which every file in the fixture predates.
+    /// A base taken a second from now.
+    ///
+    /// The fixture's files are written milliseconds before this is called, so
+    /// a base taken *now* would be in their own second and `unchanged` would
+    /// -- correctly -- refuse to share any of them. A second later is where
+    /// the clock actually is by the time anybody takes a second archive, and
+    /// it is what lets these tests be about the thing they are testing.
     fn base_at(tree: PathBuf) -> Base {
         Base {
             tree,
-            taken: Utc::now(),
+            taken: Utc::now() + chrono::Duration::seconds(1),
         }
+    }
+
+    /// Push a file's mtime back, for the tests that need one file clearly
+    /// older than another without waiting a second to get it.
+    fn backdate(path: &Path, seconds: i64) {
+        let now = std::time::SystemTime::now();
+        let then = now - std::time::Duration::from_secs(seconds as u64);
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(then))
+            .unwrap();
     }
 
     fn settings<'a>(filters: &'a Filters, base: Option<Base>) -> Settings<'a> {
@@ -462,6 +490,62 @@ mod tests {
             fs::read_to_string(second.join("index.html")).unwrap(),
             "<h1>uhoh!!</h1>",
             "while the second holds what the tree says now"
+        );
+    }
+
+    /// The case that was failing one run in eight, made deterministic.
+    ///
+    /// A file whose mtime falls in the same second the base archive was taken
+    /// in -- even a hair *before* it, which a coarse-clock mtime really does
+    /// produce -- must be copied rather than shared. Sharing it would put the
+    /// previous archive's bytes in this one under the current file's name.
+    #[test]
+    fn a_file_stamped_in_the_same_second_as_the_base_is_not_shared() {
+        let fixture = fixture();
+        // Backdated *before* the first archive, so its copy carries the same
+        // old timestamp: this file is the control, clearly older than the
+        // base, and whatever happens to the edited one it has to stay shared.
+        backdate(&fixture.root.join("css/site.css"), 60);
+        let (_first, _) = archive(&fixture, "first", None);
+        let first = fixture.store.join("first").join("tree");
+
+        fs::write(fixture.root.join("index.html"), "<h1>uhoh!!</h1>").unwrap();
+        let stamped = fs::metadata(fixture.root.join("index.html"))
+            .unwrap()
+            .modified()
+            .unwrap();
+
+        // The base claims to have been taken a moment *after* the file was
+        // written, within the same second -- which is what the two clocks
+        // produce between them.
+        let taken = DateTime::<Utc>::from(stamped) + chrono::Duration::milliseconds(1);
+        let filters = Filters::default();
+        let tree = fixture.store.join("second").join("tree");
+        let outcome = write(
+            &mut LocalFs::new(),
+            &fixture.root,
+            &tree,
+            &Settings {
+                base: Some(Base {
+                    tree: first.clone(),
+                    taken,
+                }),
+                dedup: true,
+                read_only: false,
+                filters: &filters,
+            },
+            &mut Silent,
+        )
+        .unwrap();
+
+        assert_eq!(
+            outcome.linked, 1,
+            "the untouched css is still shared, so this is not just dedup failing"
+        );
+        assert_eq!(
+            fs::read_to_string(tree.join("index.html")).unwrap(),
+            "<h1>uhoh!!</h1>",
+            "and the changed file is this archive's own copy"
         );
     }
 

@@ -13,6 +13,15 @@
 //! detail panel, because the question this screen is opened with is "which
 //! copy was the one from before the rewrite", and the answer to that is prose
 //! somebody typed.
+//!
+//! **Notes are written here too**, in a box of their own where the detail
+//! panel sits. They began on the status line, as every other prompt does, and
+//! that was wrong twice over: the label -- `note for the archive of <root>` --
+//! took most of a line before a character was typed, and a status line does
+//! not scroll, so the rest of a sentence was typed into somewhere it could
+//! not be read back from. A note is also the one prompt whose answer wants
+//! company: what you called the *last* one is the best guide to what to call
+//! this one, and it is on screen above the box.
 
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -24,17 +33,19 @@ use ratatui::{
 
 use super::{hint, HitMap, Target};
 use crate::{
-    app::App,
+    app::{App, Prompt},
     archive::Meta,
     config::Palette,
     keys::{Action, Keymap, Mode},
 };
 
+/// `writing` is the note being typed, when one is.
 pub fn draw(
     frame: &mut Frame<'_>,
     app: &App,
     archives: &[Meta],
     cursor: usize,
+    writing: Option<&Prompt>,
     area: Rect,
     hits: &mut HitMap,
 ) {
@@ -45,11 +56,15 @@ pub fn draw(
     let writing_to = app.archive_dir();
     let palette = &app.palette;
 
+    // While a note is being written the box carries its own two keys, so the
+    // screen's footer is not drawn and the row it would have taken goes to
+    // the box instead of being left blank.
+    let (lower, footer_height) = if writing.is_some() { (6, 0) } else { (7, 1) };
     let [header, body, detail, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(5),
-        Constraint::Length(7),
-        Constraint::Length(1),
+        Constraint::Length(lower),
+        Constraint::Length(footer_height),
     ])
     .areas(area);
 
@@ -87,7 +102,12 @@ pub fn draw(
             .wrap(Wrap { trim: false }),
             body,
         );
-        draw_footer(frame, palette, app.keymaps.get(Mode::Archives), footer);
+        // Before the first archive exists there is no list, and the box is
+        // the entire point of the screen being up.
+        match writing {
+            Some(prompt) => draw_note(frame, app, prompt, palette, detail),
+            None => draw_footer(frame, palette, app.keymaps.get(Mode::Archives), footer),
+        }
         return;
     }
 
@@ -121,8 +141,80 @@ pub fn draw(
 
     hits.rows(inner, state.offset(), archives.len(), Target::ArchiveEntry);
 
-    draw_detail(frame, archives.get(cursor), &writing_to, palette, detail);
-    draw_footer(frame, palette, app.keymaps.get(Mode::Archives), footer);
+    match writing {
+        Some(prompt) => draw_note(frame, app, prompt, palette, detail),
+        None => {
+            draw_detail(frame, archives.get(cursor), &writing_to, palette, detail);
+            draw_footer(frame, palette, app.keymaps.get(Mode::Archives), footer);
+        }
+    }
+}
+
+/// The note being typed, in a box of its own.
+///
+/// Full width, so the room for a note is the width of the terminal rather
+/// than whatever a label left over, and windowed on the caret so a sentence
+/// longer than the box can still be read back and corrected --
+/// [`crate::ui::text_input::TextInput::window`].
+fn draw_note(frame: &mut Frame<'_>, app: &App, prompt: &Prompt, palette: &Palette, area: Rect) {
+    let keys = hint::line(
+        app.keymaps.get(Mode::Prompt),
+        &[(Action::Submit, "save"), (Action::Cancel, "cancel")],
+    );
+
+    let block = Block::bordered()
+        // `accent`, like the password window: this is a request for input,
+        // not a warning about something destructive.
+        .border_style(Style::default().fg(palette.accent))
+        .title_top(Line::from(Span::styled(
+            format!(" {} ", prompt.kind.title()),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    // Two columns of padding, and one for the block cursor at the end.
+    let room = (inner.width as usize).saturating_sub(2);
+    let (shown, caret) = prompt.input.window(room);
+
+    let mut lines = Vec::new();
+    if let Some(subject) = prompt.kind.subject() {
+        lines.push(Line::from(Span::styled(
+            format!(" {subject}"),
+            Style::default().fg(palette.dim),
+        )));
+    }
+
+    let style = Style::default().fg(palette.fg);
+    let mut spans = vec![
+        Span::styled(" ", style),
+        Span::styled(shown.chars().take(caret).collect::<String>(), style),
+    ];
+    match shown.chars().nth(caret) {
+        Some(under) => {
+            spans.push(Span::styled(
+                under.to_string(),
+                style.add_modifier(Modifier::REVERSED),
+            ));
+            spans.push(Span::styled(
+                shown.chars().skip(caret + 1).collect::<String>(),
+                style,
+            ));
+        }
+        None => spans.push(Span::styled(
+            "\u{2588}",
+            Style::default().fg(palette.accent),
+        )),
+    }
+    lines.push(Line::from(spans));
+    lines.push(Line::from(Span::styled(
+        format!(" {}", keys.trim_start()),
+        Style::default().fg(palette.dim),
+    )));
+
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 /// What the selected archive is a copy of, and what it cost.

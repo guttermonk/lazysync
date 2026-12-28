@@ -57,6 +57,15 @@ impl Harness {
         fs::write(site.join("index.html"), "<h1>hello</h1>").unwrap();
         fs::write(site.join("css/site.css"), "body{}").unwrap();
 
+        // Aged a minute, because a tree written in the same second as its
+        // first archive is deliberately not shareable -- see
+        // `archive::write::unchanged`. A real site is not written the
+        // millisecond before you archive it, and a fixture that is makes
+        // every sharing test a race against the clock.
+        for file in ["index.html", "css/site.css"] {
+            backdate(&site.join(file), 60);
+        }
+
         let mut config = Config::default();
         config.archive.dir = dir.path().join("archives");
         // SAFETY: the mutex above makes this the only thread touching these
@@ -110,6 +119,10 @@ impl Harness {
     }
 
     /// Take an archive with a note, the way a user does: `sa`, type, Enter.
+    ///
+    /// `sa` opens the archive screen with the question on it, and the answer
+    /// leaves you there with the new archive selected -- so this ends with
+    /// Esc, which is how a user gets back to the browser they pressed it in.
     fn archive(&mut self, note: &str) {
         self.press("sa");
         assert!(
@@ -117,6 +130,12 @@ impl Harness {
             "sa should ask for the note first: {}",
             self.app.status
         );
+        assert_eq!(
+            self.app.screen,
+            Screen::Archives,
+            "and should ask it with the other notes in view"
+        );
+
         self.press(note);
         self.enter();
         // Two local panes, so the walk runs inline rather than on a thread --
@@ -125,6 +144,14 @@ impl Harness {
             !self.app.planning_in_flight(),
             "a local walk should be finished by the time the key returns"
         );
+        assert_eq!(
+            self.app.screen,
+            Screen::Archives,
+            "the answer is shown where it was asked for: {}",
+            self.app.status
+        );
+
+        self.esc();
     }
 
     /// Open a bookmark, as the connection list does.
@@ -521,6 +548,18 @@ fn the_archive_list_closes_back_to_the_browser() {
     assert_eq!(h.app.screen, Screen::Browser);
 }
 
+/// Push a file's mtime back, so "older than the last archive" can be arranged
+/// without waiting for a clock.
+fn backdate(path: &Path, seconds: u64) {
+    let then = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(then))
+        .unwrap();
+}
+
 /// A backend that is local underneath and says it is not.
 ///
 /// The refusals being tested are decided by `Vfs::scheme` and
@@ -839,4 +878,95 @@ fn deleting_reaches_into_the_store_the_archive_came_from() {
 
     assert!(!elsewhere.join(&selected.id).exists(), "{}", h.app.status);
     assert_eq!(h.archives().len(), 1, "and the other store is untouched");
+}
+
+/// The note is written on the archive screen, in a box the width of the
+/// terminal, with the existing notes above it.
+///
+/// It began on the status line, where the label -- `note for the archive of
+/// <root>` -- took most of the row before a character was typed, and what ran
+/// past the right edge could not be read back.
+#[test]
+fn the_note_is_written_in_a_box_with_the_other_notes_in_view() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut h = Harness::new();
+    h.archive("pre-responsive design");
+
+    h.press("sa");
+    let long = "the redesign that moved the nav into a drawer and broke the footer";
+    h.press(long);
+
+    let mut terminal = Terminal::new(TestBackend::new(110, 24)).unwrap();
+    terminal
+        .draw(|frame| lazysync::ui::draw(frame, &mut h.app))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let screen: String = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        screen.contains(long),
+        "a 66-character note has to be visible in full at this width:\n{screen}"
+    );
+    assert!(
+        screen.contains("pre-responsive design"),
+        "and the note from last time is what you write this one against:\n{screen}"
+    );
+    assert!(
+        !screen.contains("note for the archive of"),
+        "the status-line label is not what asks any more:\n{screen}"
+    );
+}
+
+/// Declining to name one puts you back where you pressed the key.
+#[test]
+fn cancelling_the_note_returns_to_the_browser() {
+    let mut h = Harness::new();
+
+    h.press("sa");
+    assert_eq!(h.app.screen, Screen::Archives);
+    h.esc();
+
+    assert_eq!(h.app.screen, Screen::Browser);
+    assert!(h.archives().is_empty(), "and nothing was taken");
+}
+
+/// A note longer than the box scrolls with the caret, so the end of a long
+/// one is readable while it is being typed.
+#[test]
+fn a_note_longer_than_the_box_scrolls_rather_than_clipping() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut h = Harness::new();
+    h.press("sa");
+    let long: String = std::iter::repeat_n("one two three four five ", 8).collect();
+    h.press(&long);
+
+    let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+    terminal
+        .draw(|frame| lazysync::ui::draw(frame, &mut h.app))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let screen: String = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // The tail is what you are looking at while you type, and the caret has
+    // to be in view with it.
+    assert!(
+        screen.contains("four five"),
+        "the end of the note must be on screen:\n{screen}"
+    );
 }

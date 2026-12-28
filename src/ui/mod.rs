@@ -61,6 +61,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
             app,
             &app.archives,
             app.archive_cursor,
+            writing_a_note(app),
             body,
             &mut hits,
         ),
@@ -120,12 +121,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
         Overlay::None => {}
         Overlay::Help { scroll } => help::draw(frame, app, *scroll, &mut hits),
         Overlay::Prompt(p) => {
-            // A secret gets a window; everything else keeps the status line.
-            // See `prompt` for why the two are drawn differently, and
-            // `draw_prompt_line` for why search in particular stays put.
+            // A secret gets a window; a note is drawn by the archive screen,
+            // in a box with the existing notes above it; everything else
+            // keeps the status line. See `prompt` for why the first two are
+            // drawn differently, and `draw_prompt_line` for why search in
+            // particular stays put.
             if p.kind.is_secret() {
                 prompt::draw(frame, app, p);
-            } else {
+            } else if writing_a_note(app).is_none() {
                 draw_prompt_line(frame, app, status_line, p);
             }
         }
@@ -133,6 +136,23 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App) {
     }
 
     app.hits = hits;
+}
+
+/// The note being typed, when the archive screen is the one drawing it.
+///
+/// A note is the one prompt that is not drawn where prompts are drawn. It
+/// started on the status line and did not fit: the label named the whole root
+/// before a character was typed, and the line does not scroll. It is also the
+/// one whose answer wants the other answers in view -- what the last archive
+/// was called is the best guide to what to call this one.
+fn writing_a_note(app: &App) -> Option<&Prompt> {
+    if !matches!(app.screen, Screen::Archives) {
+        return None;
+    }
+    match &app.overlay {
+        Overlay::Prompt(prompt) if prompt.kind.is_note() => Some(prompt),
+        _ => None,
+    }
 }
 
 /// Take the colour out of everything already drawn, so that what goes on top
