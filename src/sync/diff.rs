@@ -213,6 +213,12 @@ fn walk(
     let source_entries = match source.list(&source_dir) {
         Ok(entries) => entries,
         Err(e) if e.is_connection_lost() => {
+            // Logged as well as reported, because of *where* the report
+            // goes: the status line, which is one row, holds one sentence,
+            // and is gone by the next keystroke. Diagnosing the last one of
+            // these took a second run with the log level raised, which is a
+            // poor thing to ask of somebody whose sync just died.
+            tracing::warn!("the walk gave up listing {}: {e}", source_dir.display());
             built.aborted = Some(format!("the source connection dropped: {e}"));
             return Flow::Cancel;
         }
@@ -245,6 +251,7 @@ fn walk(
         // became a creation. The window offered to upload 1539 files and 52
         // MB over a tree where five files had changed.
         Err(e) if e.is_connection_lost() => {
+            tracing::warn!("the walk gave up listing {}: {e}", dest_dir.display());
             built.aborted = Some(format!("the connection dropped: {e}"));
             return Flow::Cancel;
         }

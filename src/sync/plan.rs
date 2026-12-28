@@ -508,7 +508,14 @@ impl Plan {
     /// anything was left behind. Exclude the row with `space` to say so
     /// deliberately.
     pub fn can_apply(&self) -> bool {
-        self.refusal.is_none()
+        // A walk that gave up describes part of a tree with no way to tell
+        // which part, which is why the TUI throws such a plan away rather
+        // than showing it. The headless path had no equivalent check and
+        // would apply whatever had been built before the session died --
+        // reporting success for a sync that covered some unknown fraction of
+        // the tree, from cron, where nobody saw the status line that said so.
+        self.aborted.is_none()
+            && self.refusal.is_none()
             && self.undecided().next().is_none()
             && self
                 .included()
@@ -1234,6 +1241,30 @@ mod tests {
 
         plan.refusal = Some("too many deletions".into());
         assert!(!plan.can_apply());
+    }
+
+    /// A walk that gave up part way is not a plan, however many rows it
+    /// managed to build.
+    ///
+    /// The TUI never shows such a plan, so this was invisible there -- but
+    /// the headless path asked only `can_apply`, and would have applied
+    /// whatever had been built before the session died, from cron, reporting
+    /// success for a sync that covered an unknown fraction of the tree.
+    #[test]
+    fn a_plan_whose_walk_was_cut_short_cannot_be_applied() {
+        let mut plan = plan_with(vec![create_row(
+            "a".into(),
+            &entry("a", 1, Some(1)),
+            Method::SizeMtime,
+            1,
+        )]);
+        assert!(plan.can_apply());
+
+        plan.aborted = Some("the connection dropped: listing /srv: not connected".into());
+        assert!(
+            !plan.can_apply(),
+            "half a tree's worth of rows is not half a sync"
+        );
     }
 
     /// Parents must come before children, or a create fails on a missing

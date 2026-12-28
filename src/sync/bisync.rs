@@ -449,6 +449,7 @@ fn walk(
             // its own stall timeout. See `diff::walk`, which carries the
             // story this came from.
             Err(e) if e.is_connection_lost() => {
+                tracing::warn!("the bisync walk gave up: {e}");
                 built.aborted = Some(format!("the connection dropped: {e}"));
                 return Flow::Cancel;
             }

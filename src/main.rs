@@ -227,6 +227,23 @@ fn run_headless_sync(
 
     print_plan(&plan, profile.mode.label());
 
+    // A walk that died part way describes some unknown fraction of the tree.
+    // Reported before the plan is printed as though it were one, and before
+    // `--yes` could apply it: from cron there is nobody to notice that the
+    // numbers are smaller than they should be.
+    if let Some(why) = &plan.aborted {
+        // Recorded with the refusals, which is where "nothing ran, and here
+        // is why" already lives -- the one question a cron run leaves behind.
+        let _ = audit::append(&audit::Entry::refusal(
+            chrono::Utc::now(),
+            profile.mode.label(),
+            &source_root.display().to_string(),
+            &dest_root.display().to_string(),
+            why,
+        ));
+        anyhow::bail!("{why}");
+    }
+
     if let Some(refusal) = &plan.refusal {
         // Logged before bailing. A refusal is the most interesting thing a
         // cron run can produce -- it means a sync was stopped from doing
