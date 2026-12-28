@@ -22,7 +22,7 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::keys::{KeymapSection, Keymaps, Mode};
+use crate::keys::{KeymapSection, Keymaps, Scope};
 
 pub use theme::{Palette, Preset, Theme};
 
@@ -68,8 +68,12 @@ pub struct Config {
     pub confirm: Confirm,
     pub theme: Theme,
 
-    /// Per-mode keymaps. Resolved into [`Keymaps`] by [`Config::keymaps`].
-    pub keys: BTreeMap<Mode, KeymapSection>,
+    /// Keymaps, per mode or shared.
+    ///
+    /// `[keys.browser]` is one mode's; `[keys.all]` is every mode that is not
+    /// a text field, applied before each mode's own tables. Resolved into
+    /// [`Keymaps`] by [`Config::keymaps`].
+    pub keys: BTreeMap<Scope, KeymapSection>,
 
     /// Named sync profiles, referenced by bookmarks and `lazysync sync`.
     pub profiles: BTreeMap<String, Profile>,
@@ -118,7 +122,35 @@ impl Config {
             }
         };
 
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let config: Self =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        config
+            .validate()
+            .with_context(|| path.display().to_string())?;
+        Ok(config)
+    }
+
+    /// What the parser cannot say on its own.
+    ///
+    /// Only one rule so far, and it is here rather than silently ignored
+    /// because a keymap table that does nothing is indistinguishable from a
+    /// broken feature -- the same reasoning that makes an unknown field an
+    /// error rather than a warning.
+    fn validate(&self) -> Result<()> {
+        if self
+            .keys
+            .get(&Scope::All)
+            .is_some_and(|shared| shared.base.is_some())
+        {
+            anyhow::bail!(
+                "[keys.all] cannot have a `base` table: `base` means \"start from nothing but \
+                 this\", and applying that to every mode would leave each one with no keys for \
+                 its own actions -- no apply in the confirmation window, no delete in the \
+                 connection list. Use `set`, `extra` or `unbind` here, or put `base` under the \
+                 one mode it is meant for."
+            );
+        }
+        Ok(())
     }
 
     /// Load from the default location, or an explicit override.
@@ -952,7 +984,7 @@ hide_command = ["zellij", "action", "hide-floating-panes"]
         let maps = config.keymaps();
         let browser = maps.get(Mode::Browser);
 
-        use crate::keys::{Action, Key, ModifiedKey, Resolution};
+        use crate::keys::{Action, Key, Mode, ModifiedKey, Resolution};
         assert_eq!(
             browser.resolve(&[ModifiedKey::plain(Key::Char('x'))]),
             Resolution::Exact(Action::Quit)

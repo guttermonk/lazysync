@@ -281,7 +281,7 @@ mod tests {
     /// genuine ambiguity, and waiting is how vim resolves it.
     #[test]
     fn a_chord_with_a_fallback_still_expires() {
-        use crate::keys::{KeyCombo, Keymap, KeymapSection};
+        use crate::keys::{KeyCombo, Keymap, KeymapSection, Scope};
         use std::collections::BTreeMap;
 
         let section = KeymapSection {
@@ -291,7 +291,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let maps = Keymaps::resolve(&BTreeMap::from([(Mode::Browser, section)]));
+        let maps = Keymaps::resolve(&BTreeMap::from([(Scope::One(Mode::Browser), section)]));
 
         let mut d = Dispatcher::new(Duration::from_millis(500));
         assert_eq!(d.key(Mode::Browser, &maps, key('d')), Dispatch::Pending);
@@ -342,7 +342,7 @@ mod tests {
     /// the timeout expires rather than being lost.
     #[test]
     fn a_timed_out_chord_fires_its_fallback() {
-        use crate::keys::{KeyCombo, Keymap, KeymapSection};
+        use crate::keys::{KeyCombo, Keymap, KeymapSection, Scope};
         use std::collections::BTreeMap;
 
         let section = KeymapSection {
@@ -352,7 +352,7 @@ mod tests {
             ])),
             ..Default::default()
         };
-        let maps = Keymaps::resolve(&BTreeMap::from([(Mode::Browser, section)]));
+        let maps = Keymaps::resolve(&BTreeMap::from([(Scope::One(Mode::Browser), section)]));
 
         let mut d = Dispatcher::new(Duration::from_millis(1));
         assert_eq!(d.key(Mode::Browser, &maps, key('d')), Dispatch::Pending);
@@ -471,7 +471,7 @@ unbind = ["esc"]
     /// rather than aborting a chord that has not begun.
     #[test]
     fn the_cancel_key_still_starts_a_chord_of_its_own() {
-        use crate::keys::{KeyCombo, Keymap, KeymapSection};
+        use crate::keys::{KeyCombo, Keymap, KeymapSection, Scope};
         use std::collections::BTreeMap;
 
         let section = KeymapSection {
@@ -481,7 +481,7 @@ unbind = ["esc"]
             ])),
             ..Default::default()
         };
-        let maps = Keymaps::resolve(&BTreeMap::from([(Mode::Browser, section)]));
+        let maps = Keymaps::resolve(&BTreeMap::from([(Scope::One(Mode::Browser), section)]));
         let mut d = Dispatcher::new(Duration::from_millis(500));
 
         assert_eq!(d.key(Mode::Browser, &maps, key('q')), Dispatch::Pending);

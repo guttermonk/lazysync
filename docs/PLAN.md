@@ -173,7 +173,19 @@ Directly borrowed from `inlyne/src/keybindings/`: an `Action` enum paired with
 Extension inlyne doesn't need: **per-mode keymaps**, because `d` means delete in
 the browser and a literal `d` in a text field.
 
-**Four tables per mode, not two.** `base` and `extra` could not express the
+**A shared section as well as per-mode ones.** `[keys.all]` applies to every
+mode that is not a text field, before that mode's own tables. Added after an
+archive screen shipped and was found ignoring a keymap that had been rebound
+in seven other modes -- because the config predated the mode, and per-mode
+tables cannot cover a mode that does not exist yet. Motion is the case: `j`
+and `k` mean the same thing in all nine list-shaped modes, so moving them
+should be one statement. `prompt` and `form` are excluded, since every
+printable key there is literal text; `base` is refused outright, because
+"start from nothing but this" applied to every mode leaves each one with no
+keys for its own actions.
+
+**Four tables per mode, not two.** `base` and `extra`
+ could not express the
 ordinary case — change a handful of keys and have the ones they replaced stop
 working — because `extra` resolves collisions by *key* and so can add a
 binding but never move one. Applied in this order:

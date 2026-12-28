@@ -18,4 +18,4 @@ mod serialization;
 
 pub use action::{Action, Mode};
 pub use combo::{Key, KeyCombo, ModifiedKey, Mods, ParseKeyError};
-pub use keymap::{Keymap, KeymapSection, Keymaps, Resolution};
+pub use keymap::{Keymap, KeymapSection, Keymaps, Resolution, Scope};

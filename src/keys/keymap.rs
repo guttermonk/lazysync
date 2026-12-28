@@ -1,6 +1,6 @@
 //! Keymaps, and how a key press becomes an action.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -151,6 +151,62 @@ pub struct KeymapSection {
     pub unbind: Option<Vec<KeyCombo>>,
 }
 
+/// Which modes a `[keys.*]` section applies to.
+///
+/// `[keys.browser]` is one mode; `[keys.all]` is every mode that is not
+/// typing text into a field. The shared section exists because the thing
+/// people remap is *motion* -- `h j k l` off the home row, or onto it -- and
+/// motion means the same thing in all nine list-shaped modes. Writing it out
+/// nine times is nine places to forget, and a mode added later than the
+/// config inherits nothing: exactly how an archive screen ended up ignoring
+/// a keymap that had been rebound everywhere else.
+///
+/// **Text-input modes are excluded, and that is not a limitation.** In a
+/// prompt or a form every printable key is literal text -- see
+/// [`Mode::takes_text_input`] -- so a shared `MoveDown = "e"` would make `e`
+/// unavailable for typing a filename. Those two maps are deliberately thin
+/// and stay that way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Scope {
+    /// Every mode that is not a text field. Applied before the mode's own
+    /// tables, so a mode always has the last word about its own keys.
+    All,
+    One(Mode),
+}
+
+impl Scope {
+    /// The name used in config: `[keys.all]`, `[keys.browser]`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::One(mode) => mode.name(),
+        }
+    }
+
+    /// Parse a section name.
+    pub fn parse(s: &str) -> Option<Self> {
+        if s == "all" {
+            return Some(Self::All);
+        }
+        Mode::parse(s).map(Self::One)
+    }
+
+    /// Whether this section's tables reach `mode`.
+    pub const fn covers(self, mode: Mode) -> bool {
+        match self {
+            // The exclusion that keeps a prompt typeable.
+            Self::All => !mode.takes_text_input(),
+            Self::One(one) => one as u8 == mode as u8,
+        }
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 /// The resolved keymap for every mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymaps(BTreeMap<Mode, Keymap>);
@@ -176,23 +232,32 @@ impl Keymaps {
     /// subtracts, and a veto that another table could reinstate would be no
     /// veto at all -- the whole reason to reach for it is to guarantee a key
     /// reaches the terminal instead of lazysync.
-    pub fn resolve(sections: &BTreeMap<Mode, KeymapSection>) -> Self {
+    pub fn resolve(sections: &BTreeMap<Scope, KeymapSection>) -> Self {
         let mut maps = BTreeMap::new();
+        let shared = sections.get(&Scope::All);
 
         for mode in Mode::ALL {
-            let section = sections.get(&mode);
+            let section = sections.get(&Scope::One(mode));
             let mut map = section
                 .and_then(|s| s.base.clone())
                 .unwrap_or_else(|| defaults::for_mode(mode));
 
-            if let Some(set) = section.and_then(|s| s.set.as_ref()) {
-                apply_set(&mut map, set);
-            }
-            if let Some(extra) = section.and_then(|s| s.extra.as_ref()) {
-                apply_extra(&mut map, extra);
-            }
-            if let Some(unbind) = section.and_then(|s| s.unbind.as_ref()) {
-                apply_unbind(&mut map, unbind);
+            // The shared section first, so the mode's own tables have the
+            // last word: "this is how I move" is general, "and `o` restores
+            // an archive" is specific, and the specific has to win. `base` is
+            // refused in `[keys.all]` at load -- a map that replaced every
+            // mode's would leave each one with no keys for its own actions.
+            let shared = shared.filter(|_| Scope::All.covers(mode));
+            for section in [shared, section].into_iter().flatten() {
+                if let Some(set) = &section.set {
+                    apply_set(&mut map, set);
+                }
+                if let Some(extra) = &section.extra {
+                    apply_extra(&mut map, extra);
+                }
+                if let Some(unbind) = &section.unbind {
+                    apply_unbind(&mut map, unbind);
+                }
             }
 
             maps.insert(mode, map);
@@ -577,7 +642,7 @@ mod tests {
         ));
 
         let sections = BTreeMap::from([(
-            Mode::Browser,
+            Scope::One(Mode::Browser),
             KeymapSection {
                 base: Some(base),
                 set: Some(map(&[(Action::MoveDown, &['e'])])),
@@ -698,7 +763,7 @@ mod tests {
     #[test]
     fn unbind_wins_over_extra() {
         let sections = BTreeMap::from([(
-            Mode::Browser,
+            Scope::One(Mode::Browser),
             KeymapSection {
                 base: Some(map(&[(Action::Quit, &['q'])])),
                 set: None,
@@ -718,7 +783,7 @@ mod tests {
     #[test]
     fn the_four_tables_compose() {
         let sections = BTreeMap::from([(
-            Mode::Browser,
+            Scope::One(Mode::Browser),
             KeymapSection {
                 base: Some(map(&[
                     (Action::MoveDown, &['j']),
@@ -796,7 +861,7 @@ mod tests {
     #[test]
     fn base_replaces_the_defaults_entirely() {
         let sections = BTreeMap::from([(
-            Mode::Browser,
+            Scope::One(Mode::Browser),
             KeymapSection {
                 base: Some(map(&[(Action::Quit, &['x'])])),
                 ..Default::default()
@@ -856,5 +921,149 @@ mod tests {
         let shift_g: ModifiedKey = "G".parse().unwrap();
         assert_eq!(shift_g.mods, Mods::NONE);
         assert_eq!(shift_g.key, Key::Char('G'));
+    }
+}
+
+#[cfg(test)]
+mod shared {
+    use std::collections::BTreeMap;
+
+    use super::{Keymap, KeymapSection, Keymaps, Scope};
+    use crate::keys::{Action, KeyCombo, Mode, ModifiedKey};
+
+    fn combo(key: char) -> KeyCombo {
+        KeyCombo::single(ModifiedKey::plain(crate::keys::Key::Char(key)))
+    }
+
+    /// `[keys.all] set = [["MoveDown", "e"]]`, which is the case this exists
+    /// for: one declaration instead of one per mode.
+    fn shared_motions() -> BTreeMap<Scope, KeymapSection> {
+        BTreeMap::from([(
+            Scope::All,
+            KeymapSection {
+                set: Some(Keymap(vec![
+                    (Action::MoveDown, combo('e')),
+                    (Action::MoveUp, combo('i')),
+                ])),
+                ..Default::default()
+            },
+        )])
+    }
+
+    #[test]
+    fn a_shared_table_reaches_every_list_mode() {
+        let maps = Keymaps::resolve(&shared_motions());
+
+        for mode in [
+            Mode::Browser,
+            Mode::Bookmarks,
+            Mode::Confirm,
+            Mode::Queue,
+            Mode::Log,
+            Mode::Archives,
+            Mode::Help,
+        ] {
+            let map = maps.get(mode);
+            assert!(
+                map.combos_for(Action::MoveDown).contains(&&combo('e')),
+                "{mode} did not take the shared binding"
+            );
+            assert!(
+                !map.combos_for(Action::MoveDown).contains(&&combo('j')),
+                "{mode} kept `j` as well, so `set` did not resolve by action"
+            );
+        }
+    }
+
+    /// The exclusion that keeps a filename typeable. In a prompt or a form
+    /// every printable key is literal text, so a shared motion key would take
+    /// a letter out of the alphabet.
+    #[test]
+    fn a_shared_table_does_not_reach_a_text_field() {
+        let maps = Keymaps::resolve(&shared_motions());
+
+        for mode in [Mode::Prompt, Mode::Form] {
+            assert!(
+                maps.get(mode)
+                    .resolve(&[ModifiedKey::plain(crate::keys::Key::Char('e'))])
+                    == super::Resolution::None,
+                "`e` must still be the letter e in {mode}"
+            );
+        }
+    }
+
+    /// The general is applied first, so the specific wins. "This is how I
+    /// move" and "and `o` restores an archive" must not fight.
+    #[test]
+    fn a_mode_has_the_last_word_over_the_shared_table() {
+        let mut sections = shared_motions();
+        sections.insert(
+            Scope::One(Mode::Archives),
+            KeymapSection {
+                set: Some(Keymap(vec![(Action::RestoreArchive, combo('o'))])),
+                ..Default::default()
+            },
+        );
+
+        let map = Keymaps::resolve(&sections);
+        let archives = map.get(Mode::Archives);
+
+        assert!(archives
+            .combos_for(Action::RestoreArchive)
+            .contains(&&combo('o')));
+        assert!(
+            archives.combos_for(Action::MoveDown).contains(&&combo('e')),
+            "and the shared motion is still there"
+        );
+    }
+
+    /// A mode that rebinds the same action keeps its own answer.
+    #[test]
+    fn a_mode_can_override_a_shared_binding() {
+        let mut sections = shared_motions();
+        sections.insert(
+            Scope::One(Mode::Queue),
+            KeymapSection {
+                set: Some(Keymap(vec![(Action::MoveDown, combo('t'))])),
+                ..Default::default()
+            },
+        );
+
+        let maps = Keymaps::resolve(&sections);
+        assert!(maps
+            .get(Mode::Queue)
+            .combos_for(Action::MoveDown)
+            .contains(&&combo('t')));
+        assert!(
+            maps.get(Mode::Browser)
+                .combos_for(Action::MoveDown)
+                .contains(&&combo('e')),
+            "and every other mode still follows the shared table"
+        );
+    }
+
+    /// Section names are one namespace: `all` alongside the modes, and a typo
+    /// in either reads as a typo.
+    #[test]
+    fn scope_names_round_trip() {
+        assert_eq!(Scope::parse("all"), Some(Scope::All));
+        assert_eq!(Scope::parse("archives"), Some(Scope::One(Mode::Archives)));
+        assert_eq!(Scope::parse("every"), None);
+        assert_eq!(Scope::All.name(), "all");
+        assert_eq!(Scope::One(Mode::Browser).to_string(), "browser");
+    }
+
+    #[test]
+    fn a_typo_in_a_section_name_lists_the_real_ones() {
+        let err = toml::from_str::<crate::config::Config>(
+            r#"
+            [keys.archive]
+            set = [["MoveDown", "e"]]
+            "#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("archives"), "{err}");
+        assert!(err.to_string().contains("all"), "{err}");
     }
 }

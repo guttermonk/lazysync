@@ -236,7 +236,7 @@ mod tests {
     use crate::{
         app::{Answer, App, Overlay, Pending, Question},
         config::Config,
-        keys::{Action, KeyCombo, Keymap, KeymapSection, Mode},
+        keys::{Action, KeyCombo, Keymap, KeymapSection, Mode, Scope},
     };
 
     /// Render the whole frame, so what is asserted is what a user sees.
@@ -330,7 +330,7 @@ set = [
     #[test]
     fn an_unbound_answer_is_left_out_of_the_footer() {
         let sections = BTreeMap::from([(
-            Mode::Question,
+            Scope::One(Mode::Question),
             KeymapSection {
                 base: Some(Keymap(vec![(
                     Action::Cancel,

@@ -390,6 +390,12 @@ fn archives() -> Keymap {
         (Action::DeleteArchive, chord("dd")),
         (Action::Refresh, ctrl('r')),
         (Action::Help, c('?')),
+        // `h` backs out, as `l` goes in. The browser's own pair, on a screen
+        // of the same shape: a list you open something from and leave again.
+        // It also means a keymap that moves the motion keys -- Colemak puts
+        // them on `n e i o` -- moves "back" with them, rather than leaving it
+        // on a key that layout no longer uses.
+        (Action::Cancel, c('h')),
         (Action::Cancel, n(Key::Esc)),
         (Action::Cancel, ctrl('c')),
         (Action::Quit, c('q')),
@@ -401,6 +407,10 @@ fn archives() -> Keymap {
 fn log() -> Keymap {
     let mut bindings = motions();
     bindings.extend([
+        // `h` backs out here too: the log is the archive list's neighbour --
+        // opened from the browser, left again with one key -- and the two
+        // screens should not disagree about which key that is.
+        (Action::Cancel, c('h')),
         (Action::Cancel, n(Key::Esc)),
         (Action::Cancel, ctrl('c')),
         (Action::Cancel, c('q')),

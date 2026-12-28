@@ -14,7 +14,34 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
 };
 
-use super::combo::{Key, KeyCombo, ModifiedKey};
+use super::{
+    combo::{Key, KeyCombo, ModifiedKey},
+    keymap::Scope,
+};
+
+/// `[keys.all]` and `[keys.browser]` are the same kind of heading, so they
+/// are the same type -- and a typo in one has to read like a typo rather
+/// than like an unknown section.
+impl<'de> Deserialize<'de> for Scope {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::parse(&name).ok_or_else(|| {
+            let known: Vec<&str> = std::iter::once("all")
+                .chain(super::Mode::ALL.iter().map(|mode| mode.name()))
+                .collect();
+            de::Error::custom(format!(
+                "unknown keymap section {name:?}; expected one of {}",
+                known.join(", ")
+            ))
+        })
+    }
+}
+
+impl Serialize for Scope {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
 
 /// The `{ key = "d", mod = ["Ctrl"] }` form.
 #[derive(Deserialize)]

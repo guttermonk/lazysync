@@ -131,7 +131,7 @@ generated from, so the footers follow your config rather than this page.
 | Toggles | `S` synchronized browsing · `u` union view · `.` hidden files |
 | Sync | `sp` push · `sl` pull · `sm` mirror push · `sb` bisync · `ss` profile · `sw` watch · `sL` audit log |
 | Archives | `sa` archive this tree · `sA` the archive list |
-| In the archive list | `enter` restore · `X` restore exactly (deletes) · `r` note · `dd` delete |
+| In the archive list | `enter` or `l` restore · `X` restore exactly (deletes) · `r` note · `dd` delete · `h` back |
 | Files | `e` edit · `a` new file · `A` new directory · `r` rename · `dd` delete · `p` permissions |
 | On a file | `enter` default sync · `shift+enter` or `gx` open externally |
 
@@ -851,8 +851,8 @@ shift+drag; `mouse = false` gets it back unconditionally.
 
 Keymaps are per UI mode — `d` is delete in the browser and a literal `d` in a
 text field. The modes are `bookmarks`, `browser`, `confirm`, `question`,
-`form`, `prompt`, `help`, `queue` and `log`. Within a mode there are four
-tables, applied in this order:
+`form`, `prompt`, `help`, `queue`, `log` and `archives`. Within a mode there
+are four tables, applied in this order:
 
 | Table | Means | Resolves collisions by |
 | --- | --- | --- |
@@ -898,7 +898,31 @@ unbind = ["esc"]                # let zellij or tmux close its popup
 chords, because otherwise `s` would still be swallowed while lazysync waited
 to see whether a chord was coming.
 
-**Esc is never the only way out.** Every mode binds `ctrl+c` to cancel as
+**`[keys.all]` is every mode at once**, applied before each mode's own tables
+so the specific always wins. It is for the thing people actually remap —
+motion — which means the same in all nine list-shaped modes:
+
+```toml
+[keys.all]
+set = [["MoveDown", "e"], ["MoveUp", "i"]]   # Colemak home row
+
+[keys.browser]                                # only what is browser-specific
+set = [["EnterDir", "o"], ["ParentDir", "n"]]
+```
+
+Without it the same two lines go in every mode you use, and a mode added by a
+later version inherits nothing — which is how an archive screen ends up
+ignoring a keymap that had been rebound everywhere else.
+
+**It deliberately skips `prompt` and `form`**, where every printable key is
+literal text: a shared `MoveDown = "e"` there would take a letter out of the
+alphabet while you typed a filename. And `base` is refused in `[keys.all]` —
+"start from nothing but this" applied to every mode would leave each one with
+no keys for its own actions. lazysync says so at startup rather than booting
+into a program with no `apply` key.
+
+**Esc is never the only way out.** Every mode binds
+ `ctrl+c` to cancel as
 well, because a multiplexer can take Esc before lazysync sees it. lazysync
 quits on `q` or `ZZ`, so nothing treats `ctrl+c` as "exit". Whatever you leave
 bound to `Cancel` is also what backs out of a half-typed chord.

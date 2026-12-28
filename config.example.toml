@@ -499,7 +499,30 @@ cursor = "fill"
 #
 # Modifiers: "Alt", "Ctrl", "Shift", "Super"
 #
-# Modes: bookmarks, browser, confirm, form, prompt, help, queue, log
+# Modes: bookmarks, browser, confirm, question, form, prompt, help, queue,
+# log, archives -- and `all`, below.
+
+# `[keys.all]` is every mode at once, applied BEFORE each mode's own tables so
+# the specific always wins. It is where motion belongs: `j`/`k` mean the same
+# thing in every list, so moving them is one statement rather than one per
+# mode -- and a mode added by a later version then inherits your layout
+# instead of ignoring it.
+#
+#     [keys.all]
+#     set = [["MoveDown", "e"], ["MoveUp", "i"]]    # Colemak home row
+#
+#     [keys.browser]                                # only the mode-specific
+#     set = [["EnterDir", "o"], ["ParentDir", "n"]]
+#
+# `prompt` and `form` are deliberately skipped: there every printable key is
+# literal text, and a shared motion key would take a letter out of the
+# alphabet while you type a filename.
+#
+# `base` is refused in `[keys.all]`, with an error naming it. "Start from
+# nothing but this" applied to every mode would leave each one with no keys
+# for its own actions -- no apply in the confirmation window, no delete in the
+# connection list -- and silently ignoring the table would be worse than not
+# starting.
 
 [keys.bookmarks]
 # extra = [
