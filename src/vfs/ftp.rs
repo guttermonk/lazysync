@@ -224,7 +224,27 @@ fn supports_mlsd(client: &mut FtpFs) -> bool {
 /// connection is busy with a transfer, or a line came back in a shape this
 /// cannot read. None of those is worth failing a listing over when `LIST`
 /// still works, so they are not errors.
-pub(super) fn list_mlsd(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
+/// List a directory with `MLSD`.
+///
+/// `None` means "this did not answer the question" -- no `MLSD`, a busy
+/// control channel, a line that will not parse -- and the caller asks another
+/// way. `Some(Err(..))` means the server answered, and the answer was that
+/// the path is not there.
+///
+/// **Keeping that refusal is the difference between one failed listing and a
+/// dead session**, and it is the same trap `stat_mlst` was taught to avoid.
+/// A `550 No such file or directory` used to fall through to `LIST`, whose
+/// refusal arrives *after* the data connection has been accepted -- a 450 at
+/// completion -- which `remotefs-ftp` reads as a control channel out of step
+/// and answers by marking the whole session unusable. Every call after that
+/// fails, whatever it is about, which is what a walk reports as "the
+/// connection dropped".
+///
+/// It is not hypothetical: a directory that a parent listing shows and a
+/// direct listing refuses -- a dangling symlink, or something deleted between
+/// the two commands -- killed the connection in the middle of planning a
+/// mirror of a tree with 23 directories in it.
+pub(super) fn list_mlsd(client: &mut FtpFs, path: &Path) -> Option<Result<Vec<File>, VfsError>> {
     // Every `None` below is logged, because this is a silent fallback: when
     // it happens the listing still arrives, just without the dotfiles, and
     // "the file I can see in FileZilla is missing" is not a symptom that
@@ -238,6 +258,22 @@ pub(super) fn list_mlsd(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
 
     let lines = match stream.mlsd(Some(remote)) {
         Ok(lines) => lines,
+        Err(e) if remote::reply_says_missing(&e) => {
+            tracing::debug!("MLSD of {remote}: the server says it is not there");
+            return Some(Err(VfsError::NotFound(path.display().to_string())));
+        }
+        // Refused for some other reason -- permission, most often. Still an
+        // answer *about this path*, so it ends the question here rather than
+        // being asked again with the data command that kills the session.
+        Err(e) if remote::reply_refuses_path(&e) => {
+            tracing::debug!("MLSD of {remote} refused ({e})");
+            return Some(Err(VfsError::Protocol {
+                context: format!("listing {remote}"),
+                message: e.to_string(),
+            }));
+        }
+        // About `MLSD` itself -- a server that does not have it -- which is
+        // exactly what the fallback is for.
         Err(e) => {
             tracing::debug!("MLSD of {remote} refused ({e}); falling back to LIST");
             return None;
@@ -269,7 +305,7 @@ pub(super) fn list_mlsd(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
     }
 
     tracing::debug!("MLSD of {remote} listed {} entries", files.len());
-    Some(files)
+    Some(Ok(files))
 }
 
 /// The name an `MLSD` line ends with, without parsing the facts in front of
@@ -348,6 +384,16 @@ fn strip_fact(line: &str, fact: &str) -> String {
 /// stricter than this one about ambiguous names. That is the right direction
 /// to fail in: a listing without dotfiles is incomplete, but a listing with a
 /// misparsed name in it is wrong.
+/// List a directory with `LIST -a`, for a server with no `MLSD`.
+///
+/// **Not the same contract as [`list_mlsd`]**, deliberately. That function
+/// keeps a refusal, because what it sent was a path and the server's answer
+/// is therefore about that path. What this sends is `-a /srv` -- one string,
+/// which a server is equally entitled to read as a *filename*, and several
+/// do. A `550 no such file` here may be about the directory or about the
+/// flag, and the retry below is how the difference is found out. Keeping the
+/// refusal would turn every such server into one whose directories do not
+/// exist.
 pub(super) fn list_all(client: &mut FtpFs, path: &Path) -> Option<Vec<File>> {
     let remote = path.to_str()?;
     let stream = client.stream()?;

@@ -284,13 +284,22 @@ impl Vfs for RemoteAdapter {
         // `LIST -a` where it does not, and plain `LIST` when neither answers
         // -- which lists what it always did rather than failing.
         if let Client::Ftp { client, mlsd } = &mut self.client {
-            let asked = if *mlsd {
-                super::ftp::list_mlsd(client, path)
-            } else {
-                super::ftp::list_all(client, path)
-            };
-
-            if let Some(files) = asked {
+            if *mlsd {
+                // `Some(Err(..))` is the server answering *about this path* --
+                // not there, or not yours to read -- and that ends the
+                // question. Falling through to the plain `LIST` below would
+                // send a second command at a path already refused, and its
+                // refusal arrives after the data connection has been
+                // accepted: `remotefs-ftp` reads that as a control channel
+                // out of step and marks the session unusable, so every call
+                // after it fails too. One unreadable directory would take the
+                // whole walk with it, reported as "the connection dropped".
+                match super::ftp::list_mlsd(client, path) {
+                    Some(Ok(files)) => return Ok(files.iter().map(convert).collect()),
+                    Some(Err(e)) => return Err(e),
+                    None => {}
+                }
+            } else if let Some(files) = super::ftp::list_all(client, path) {
                 return Ok(files.iter().map(convert).collect());
             }
         }
@@ -764,6 +773,30 @@ pub(super) fn reply_says_missing(error: &suppaftp::FtpError) -> bool {
 
     let body = String::from_utf8_lossy(&response.body).to_ascii_lowercase();
     unavailable && (body.contains("no such file") || body.contains("not found"))
+}
+
+/// Whether a reply is about the *path* rather than about the command.
+///
+/// The two file-unavailable codes, whatever they go on to say: 550 and 450
+/// are how a server refuses one path. `500`/`502` -- "command not
+/// understood" -- are about `MLSD` itself, and those are the ones worth
+/// asking again another way.
+///
+/// The distinction decides whether lazysync sends a second command at a path
+/// the server has already refused, and over FTP that costs the session: the
+/// `LIST` fallback is a *data* command, so its refusal arrives after the data
+/// connection has been accepted, and `remotefs-ftp` reads a refusal at
+/// completion as a control channel out of step. It marks the whole session
+/// unusable, and every call after that fails whatever it is about.
+pub(super) fn reply_refuses_path(error: &suppaftp::FtpError) -> bool {
+    let suppaftp::FtpError::UnexpectedResponse(response) = error else {
+        return false;
+    };
+
+    matches!(
+        response.status,
+        suppaftp::Status::FileUnavailable | suppaftp::Status::RequestFileActionIgnored
+    )
 }
 
 /// Map a `remotefs` error onto the variants the UI distinguishes.

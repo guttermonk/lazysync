@@ -810,6 +810,34 @@ one. And the `s` prefix gaining two continuations pushed `ctrl+c back` off a
 prevent: the cancel hint is now reserved before the continuations are laid
 out, so a long list can no longer truncate away the way out of itself.
 
+**The third instance of one FTP trap, this time in the listing path.** A
+mirror of a tree with 23 directories in it died part way through planning
+with "the connection dropped", against a connection that was fine. The debug
+log named it: `MLSD` of a directory the parent had listed answered `550 No
+such file or directory`, that was read as "this server cannot answer, ask
+another way", and the `LIST` which followed was accepted and *then* refused
+with a `450` at completion. `remotefs-ftp` reads a refusal after the data
+connection has been accepted as a control channel out of step, marks the
+whole session unusable, and every call after it fails whatever it is about.
+
+`stat` learned this in phase 7 and `create_dir` learned it the same week; the
+listing path had not. The rule it now follows is the sharper version: a reply
+with one of the two file-unavailable codes is an answer *about the path*, and
+ends the question -- whether it says the path is missing or merely refuses it.
+Only a refusal of the *command* -- a server with no `MLSD` -- is worth asking
+another way.
+
+It does **not** apply to the `LIST -a` fallback, and the test suite said so:
+what that sends is `-a /srv`, one string that several servers read as a
+filename, so its `550` is ambiguous between the flag and the directory. The
+retry is how the difference is found out, and keeping the refusal there turned
+every such server into one whose directories do not exist.
+
+The regression test is a mock rather than the fixture. pyftpdlib refuses a
+path on the control channel, which is harmless; reproducing the failure needs
+a server that accepts the data connection first and refuses at completion,
+and that behaviour is the whole bug.
+
 ## 11. Open questions
 
 1. **Protocol priority** — which do you actually use day to day? SFTP and FTP

@@ -1399,3 +1399,187 @@ fn deleting_a_directory_takes_the_dotfiles_inside_it_too() {
         );
     }
 }
+
+/// A directory the parent lists and the server will not open must not kill
+/// the session.
+///
+/// The reported shape: a mirror of a 23-directory tree died part way through
+/// planning with "the connection dropped", and the log showed why. An entry
+/// -- a dangling symlink, in that case -- was in its parent's `MLSD`, so the
+/// walk descended into it; `MLSD` of it answered `550 No such file or
+/// directory`; that was read as "this server cannot answer, ask another way",
+/// and the `LIST` that followed was refused *after* the data connection had
+/// been accepted. `remotefs-ftp` reads a 450 at completion as a control
+/// channel out of step and marks the whole session unusable, so every
+/// directory after that one failed too -- which is what reached the screen.
+///
+/// So the first refusal is kept: the server said it is not there, and asking
+/// again cannot make it there.
+#[test]
+fn a_directory_that_cannot_be_opened_does_not_kill_the_session() {
+    let server = server!();
+    let mut fs = server.open();
+
+    use std::os::unix::fs::PermissionsExt;
+
+    let served = server.work.join("root");
+    let real = served.join("survives");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::write(real.join("inside.txt"), b"still here").unwrap();
+
+    // Listed by its parent, and not openable. A directory with no permission
+    // bits is the version of this a fixture can produce on demand; the one
+    // that was reported was a dangling symlink, and the server answers both
+    // the same way -- a refusal of the path, not of the command.
+    let shut = served.join("shut");
+    std::fs::create_dir_all(&shut).unwrap();
+    std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let listed = fs.list(&server.remote("")).expect("the parent still lists");
+    assert!(
+        listed.iter().any(|entry| entry.name == "shut"),
+        "the fixture has to produce the case: {listed:?}"
+    );
+
+    let refused = fs.list(&server.remote("shut"));
+    assert!(
+        refused.is_err(),
+        "a directory that is not there is not an empty one"
+    );
+
+    // The session has to survive it. This is the assertion the bug was
+    // about: before the fix, everything after the refusal failed with "the
+    // control connection is unusable", whatever it was about.
+    let after = fs
+        .list(&server.remote("survives"))
+        .expect("the session is still usable after a refused listing");
+    assert!(
+        after.iter().any(|entry| entry.name == "inside.txt"),
+        "and it still lists what is there: {after:?}"
+    );
+}
+
+/// A mock of the server this was reported from: `MLSD` of a path it will not
+/// open is refused `550`, and a `LIST` of the same path is accepted and then
+/// refused at completion with `450`.
+///
+/// That second shape is the one that matters, and no fixture produces it on
+/// demand: `remotefs-ftp` reads a refusal *after* the data connection has
+/// been accepted as a control channel out of step, and marks the whole
+/// session unusable. Every call after it fails, whatever it is about.
+///
+/// Returns the port and a counter of the `LIST` commands it was sent.
+fn refuses_one_path_server() -> (u16, std::sync::Arc<AtomicUsize>) {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::{TcpListener, TcpStream},
+        sync::Arc,
+        thread,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a mock server");
+    let port = listener.local_addr().unwrap().port();
+    let lists = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&lists);
+
+    thread::spawn(move || {
+        let Ok((control, _)) = listener.accept() else {
+            return;
+        };
+        let mut out = control.try_clone().expect("clone the control socket");
+        let mut lines = BufReader::new(control);
+
+        fn say(out: &mut TcpStream, line: &str) {
+            let _ = write!(out, "{line}\r\n");
+            let _ = out.flush();
+        }
+
+        say(&mut out, "220 refuses-one-path mock ready");
+
+        let mut pending: Option<TcpListener> = None;
+        let mut line = String::new();
+
+        while lines.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let raw = line.trim_end().to_owned();
+            let command = raw.to_uppercase();
+            line.clear();
+
+            match command.split_whitespace().next().unwrap_or_default() {
+                "USER" => say(&mut out, "331 password please"),
+                "PASS" => say(&mut out, "230 logged in"),
+                "FEAT" => say(&mut out, "211-Features\r\n MLSD\r\n211 End"),
+                "TYPE" | "OPTS" | "ABOR" => say(&mut out, "200 ok"),
+                "PWD" => say(&mut out, "257 \"/\" is the current directory"),
+                "QUIT" => {
+                    say(&mut out, "221 goodbye");
+                    return;
+                }
+                "PASV" => {
+                    let data = TcpListener::bind("127.0.0.1:0").expect("bind a data port");
+                    let assigned = data.local_addr().unwrap().port();
+                    pending = Some(data);
+                    say(
+                        &mut out,
+                        &format!(
+                            "227 Entering Passive Mode (127,0,0,1,{},{})",
+                            assigned >> 8,
+                            assigned & 0xff
+                        ),
+                    );
+                }
+                // Refused outright, on the control channel. This one is
+                // harmless on its own: nothing has been opened yet.
+                "MLSD" => say(&mut out, "550 /shut: No such file or directory"),
+                // And this is the one that kills the session. The data
+                // connection is accepted first, so the refusal lands at
+                // completion rather than instead of the transfer.
+                "LIST" | "NLST" => {
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    say(&mut out, "150 here it comes");
+                    if let Some(data) = pending.take() {
+                        drop(data.accept());
+                    }
+                    say(&mut out, "450 /shut: No such file or directory");
+                }
+                _ => say(&mut out, "502 not implemented"),
+            }
+        }
+    });
+
+    (port, lists)
+}
+
+/// A path the server has already refused is not asked about again.
+///
+/// The reported failure: planning a mirror walked into a directory the server
+/// would not open, and the fallback `LIST` -- sent because a refusal was read
+/// as "this server cannot answer, try another way" -- was refused at
+/// completion. `remotefs-ftp` marked the session unusable, every later
+/// listing failed with "the control connection is unusable", and the walk
+/// reported "the connection dropped" against a connection that was fine.
+///
+/// A refusal of the *path* is an answer. Only a refusal of the *command* --
+/// a server with no `MLSD` -- is worth asking another way.
+#[test]
+fn a_refused_listing_is_not_asked_again_with_the_command_that_kills_the_session() {
+    let (port, lists) = refuses_one_path_server();
+
+    let mut target = Target::new(Protocol::Ftp, "127.0.0.1");
+    target.port = Some(port);
+    target.username = Some("anyone".into());
+
+    let mut fs = ftp::open(&target, Some(&Secret::new("anything")), timeout())
+        .expect("the mock answers a login");
+
+    let refused = fs.list(Path::new("/shut"));
+
+    assert!(
+        refused.is_err(),
+        "a directory the server refuses is not an empty one"
+    );
+    assert_eq!(
+        lists.load(Ordering::Relaxed),
+        0,
+        "the refusal was an answer; asking again with LIST is what costs the session"
+    );
+}
