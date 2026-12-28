@@ -970,3 +970,41 @@ fn a_note_longer_than_the_box_scrolls_rather_than_clipping() {
         "the end of the note must be on screen:\n{screen}"
     );
 }
+
+/// The delete confirmation names the archive, its note and its size, which is
+/// more than fits on one line. It has to wrap rather than run off the screen.
+#[test]
+fn the_delete_question_wraps_instead_of_running_off_the_screen() {
+    use ratatui::{backend::TestBackend, Terminal};
+
+    let mut h = Harness::new();
+    h.archive("Mobile responsive design 1st release");
+
+    h.press("sA");
+    h.press("dd");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    terminal
+        .draw(|frame| lazysync::ui::draw(frame, &mut h.app))
+        .unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let screen: String = (0..buffer.area.height)
+        .map(|y| {
+            (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // The end of the sentence is the half that says it cannot be undone, and
+    // it was the half being cut off.
+    assert!(
+        screen.contains("undone"),
+        "the whole question has to be readable:\n{screen}"
+    );
+    assert!(
+        screen.contains("Mobile responsive design 1st release"),
+        "including which archive it is:\n{screen}"
+    );
+}
