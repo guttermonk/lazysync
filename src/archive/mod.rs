@@ -118,6 +118,21 @@ pub struct Meta {
 
     /// Whether the copy finished.
     pub complete: bool,
+
+    /// Which store this was read out of.
+    ///
+    /// Supplied by whoever read it, never written to disk -- `skip` rather
+    /// than `skip_serializing_if`, like `Bookmark::builtin`, because a value
+    /// read back from `meta.json` could disagree with the directory the file
+    /// was actually found in, and then deleting one archive would remove
+    /// another.
+    ///
+    /// It exists because a bookmark may name its own store
+    /// (`Bookmark::archive_dir`), so the list on screen is a union of
+    /// several. An id alone stopped being enough to say which archive is
+    /// meant the moment that became possible.
+    #[serde(skip)]
+    pub store: PathBuf,
 }
 
 impl Meta {
@@ -201,7 +216,10 @@ impl Store {
 
     pub fn read_meta(&self, id: &str) -> io::Result<Meta> {
         let text = fs::read_to_string(self.meta_of(id))?;
-        serde_json::from_str(&text).map_err(io::Error::other)
+        let mut meta: Meta = serde_json::from_str(&text).map_err(io::Error::other)?;
+        // Stamped from where it was found rather than trusted from the file.
+        meta.store = self.dir.clone();
+        Ok(meta)
     }
 
     pub fn write_meta(&self, meta: &Meta) -> io::Result<()> {
@@ -211,9 +229,15 @@ impl Store {
 
     /// The archive a new copy of `root` should hardlink against.
     ///
-    /// The newest *complete* one of the same tree. An incomplete archive is
-    /// not a baseline: half its files are missing and the rest would be
-    /// linked against a tree nobody can restore.
+    /// The newest *complete* one of the same tree, **in this store**. A
+    /// bookmark that names its own store starts that store's sharing from
+    /// scratch, which is the honest reading of having asked for a separate
+    /// place: the two directories may be on different filesystems, where a
+    /// link between them cannot exist at all.
+    ///
+    /// An incomplete archive is not a baseline either: half its files are
+    /// missing and the rest would be linked against a tree nobody can
+    /// restore.
     pub fn newest_complete_for(&self, root: &Path) -> Option<Meta> {
         self.list()
             .into_iter()
@@ -241,6 +265,7 @@ impl Store {
             dedup_unavailable: None,
             symlinks_skipped: 0,
             complete: false,
+            store: self.dir.clone(),
         };
 
         fs::create_dir_all(self.tree_of(&meta.id))?;

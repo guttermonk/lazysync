@@ -19,7 +19,9 @@ use std::{
 
 use lazysync::{
     app::{App, Overlay, Screen},
+    bookmarks::Bookmark,
     config::Config,
+    connection::{Protocol, Target},
     event::{Dispatch, Dispatcher},
     keys::{Key, ModifiedKey},
     sync::{audit, plan::Action as PlanAction},
@@ -27,10 +29,15 @@ use lazysync::{
 };
 use tempfile::TempDir;
 
-/// `LAZYSYNC_DEV_STATE_DIR` is process-wide and the audit log is one file, so
-/// the tests that write to it take turns -- the same arrangement, for the same
-/// reason, as `tests/connections.rs`. Without it two tests in this file share
-/// one log and each reads the other's runs.
+/// `LAZYSYNC_DEV_STATE_DIR` and `LAZYSYNC_DEV_CONFIG_DIR` are process-wide, so
+/// the tests take turns -- the same arrangement, for the same reason, as
+/// `tests/connections.rs`. Without it two tests share one audit log and each
+/// reads the other's runs.
+///
+/// The config override matters as much as the state one here: the archive
+/// list reads every store any *saved bookmark* names, so a test without it
+/// would be reading the real `bookmarks.toml` -- and a test that saves one
+/// would be writing to it.
 static STATE_DIR: Mutex<()> = Mutex::new(());
 
 struct Harness {
@@ -52,9 +59,11 @@ impl Harness {
 
         let mut config = Config::default();
         config.archive.dir = dir.path().join("archives");
-        // The audit log and the bisync snapshots go under the state directory,
-        // which the env override keeps out of the real one.
+        // SAFETY: the mutex above makes this the only thread touching these
+        // for the lifetime of the harness.
         unsafe { std::env::set_var("LAZYSYNC_DEV_STATE_DIR", dir.path().join("state")) };
+        unsafe { std::env::set_var("LAZYSYNC_DEV_CONFIG_DIR", dir.path().join("config")) };
+        fs::create_dir_all(dir.path().join("config")).unwrap();
 
         let right = dir.path().join("elsewhere");
         fs::create_dir_all(&right).unwrap();
@@ -116,6 +125,26 @@ impl Harness {
             !self.app.planning_in_flight(),
             "a local walk should be finished by the time the key returns"
         );
+    }
+
+    /// Open a bookmark, as the connection list does.
+    fn open(&mut self, bookmark: &Bookmark) {
+        self.app.begin_open(bookmark);
+        assert_eq!(
+            self.app.screen,
+            Screen::Browser,
+            "a local bookmark opens straight into the browser: {}",
+            self.app.status
+        );
+    }
+
+    /// A `local` bookmark on the site, optionally with its own store.
+    fn local_bookmark(&self, name: &str, archive_dir: Option<PathBuf>) -> Bookmark {
+        let mut bookmark = Bookmark::from_target(name, &Target::new(Protocol::Local, ""));
+        bookmark.local_path = Some(self.site());
+        bookmark.remote_path = Some(self.dir.path().join("elsewhere"));
+        bookmark.archive_dir = archive_dir;
+        bookmark
     }
 
     fn archives(&self) -> Vec<lazysync::archive::Meta> {
@@ -462,6 +491,8 @@ fn a_store_inside_the_tree_is_refused() {
     let mut config = Config::default();
     config.archive.dir = site.join(".archives");
     unsafe { std::env::set_var("LAZYSYNC_DEV_STATE_DIR", dir.path().join("state")) };
+    unsafe { std::env::set_var("LAZYSYNC_DEV_CONFIG_DIR", dir.path().join("config")) };
+    fs::create_dir_all(dir.path().join("config")).unwrap();
 
     let mut h = Harness {
         app: App::new(config, site, dir.path().to_path_buf()).unwrap(),
@@ -715,4 +746,97 @@ fn the_archive_list_renders() {
             );
         }
     }
+}
+
+/// A bookmark can name its own store, for the tree worth keeping somewhere
+/// else -- a bigger disk, or one that is backed up.
+#[test]
+fn a_bookmark_can_name_its_own_archive_store() {
+    let mut h = Harness::new();
+    let elsewhere = h.dir.path().join("elsewhere-archives");
+
+    let bookmark = h.local_bookmark("site", Some(elsewhere.clone()));
+    h.open(&bookmark);
+
+    h.archive("kept elsewhere");
+
+    assert!(
+        lazysync::archive::Store::new(elsewhere.clone())
+            .list()
+            .iter()
+            .any(|meta| meta.note == "kept elsewhere"),
+        "the override decides where the copy goes"
+    );
+    assert!(
+        h.archives().is_empty(),
+        "and the default store is left alone"
+    );
+}
+
+/// A split store is only safe if the list reads all of them: an archive that
+/// is invisible unless the right connection happens to be open cannot be told
+/// apart from one that was lost.
+#[test]
+fn the_list_reads_every_store_a_bookmark_names() {
+    let mut h = Harness::new();
+    let elsewhere = h.dir.path().join("elsewhere-archives");
+
+    let elsewhere_bookmark = h.local_bookmark("site", Some(elsewhere.clone()));
+    // Saved, because what makes the other store visible is that *some*
+    // bookmark names it -- not that it is the one in front of you.
+    h.app.store.upsert(elsewhere_bookmark.clone());
+    h.app.store.save_default().unwrap();
+
+    h.open(&elsewhere_bookmark);
+    h.archive("over there");
+
+    // A connection that names no store, which is how the override is left
+    // behind: you leave one by opening another.
+    let plain = h.local_bookmark("plain", None);
+    h.open(&plain);
+    h.archive("over here");
+    h.press("sA");
+
+    let listed: Vec<String> = h
+        .app
+        .archives
+        .iter()
+        .map(|meta| meta.note.clone())
+        .collect();
+    assert!(listed.contains(&"over here".to_string()), "{listed:?}");
+    assert!(
+        listed.contains(&"over there".to_string()),
+        "an archive in a bookmark's store must still be findable: {listed:?}"
+    );
+}
+
+/// And the actions act on the store the archive actually came from, rather
+/// than on the one a new archive would go into.
+#[test]
+fn deleting_reaches_into_the_store_the_archive_came_from() {
+    let mut h = Harness::new();
+    let elsewhere = h.dir.path().join("elsewhere-archives");
+
+    let elsewhere_bookmark = h.local_bookmark("site", Some(elsewhere.clone()));
+    h.app.store.upsert(elsewhere_bookmark.clone());
+    h.app.store.save_default().unwrap();
+
+    h.open(&elsewhere_bookmark);
+    h.archive("over there");
+    h.open(&h.local_bookmark("plain", None));
+    h.archive("over here");
+
+    h.press("sA");
+    // Newest first, so "over here" leads; step onto the one in the other
+    // store.
+    h.press("j");
+    let selected = h.app.selected_archive().unwrap().clone();
+    assert_eq!(selected.note, "over there");
+    assert_eq!(selected.store, elsewhere);
+
+    h.press("dd");
+    h.press("y");
+
+    assert!(!elsewhere.join(&selected.id).exists(), "{}", h.app.status);
+    assert_eq!(h.archives().len(), 1, "and the other store is untouched");
 }

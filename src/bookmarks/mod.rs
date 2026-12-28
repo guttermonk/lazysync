@@ -60,6 +60,30 @@ pub struct Bookmark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_profile: Option<String>,
 
+    /// Where archives of this connection's trees are kept, overriding
+    /// `[archive] dir`.
+    ///
+    /// For the case the global setting cannot express: one tree worth keeping
+    /// on a big disk that is backed up, and everything else in the default
+    /// store. It applies while this bookmark is open and only then -- `sa`
+    /// works on any local pane, including with no bookmark open at all, and a
+    /// setting that silently did nothing in half the places the key works
+    /// would be worse than not having it.
+    ///
+    /// **Splitting the store is why the archive list reads several.**
+    /// `App::archive_stores` gathers the default and every directory any
+    /// bookmark names, so an archive taken under this connection is still
+    /// listed when it is not open. Without that, archives would disappear
+    /// from the one screen that exists to find them.
+    ///
+    /// `default` and `skip_serializing_if` are not decoration: this struct is
+    /// `deny_unknown_fields`, so a field without them turns every
+    /// `bookmarks.toml` written before it existed into a parse error -- which
+    /// loses the whole list, silently, with only the built-in entry left. See
+    /// the round-trip test at the foot of this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_dir: Option<PathBuf>,
+
     /// What Enter on a file syncs with.
     ///
     /// Enter on a *directory* enters it, as it always has. On a file it used
@@ -144,6 +168,7 @@ impl Bookmark {
             remote_path: None,
             local_path: None,
             sync_profile: None,
+            archive_dir: None,
             default_sync: None,
             sync_browse: false,
             remember_password: false,
@@ -164,6 +189,7 @@ impl Bookmark {
             remote_path: None,
             local_path: None,
             sync_profile: None,
+            archive_dir: None,
             default_sync: None,
             sync_browse: false,
             remember_password: false,
@@ -629,6 +655,55 @@ mod tests {
 
         assert_eq!(parsed, store);
         assert!(rendered.contains("[[bookmark]]"), "{rendered}");
+    }
+
+    /// The field added last, pinned twice over: it has to survive a round
+    /// trip, and a file written before it existed has to keep loading.
+    ///
+    /// The second half is the one that bites. `Bookmark` is
+    /// `deny_unknown_fields`, so a required field makes every older
+    /// `bookmarks.toml` a parse error -- and a store that fails to parse
+    /// takes the whole list with it, leaving only the built-in entry and no
+    /// message naming the field.
+    #[test]
+    fn an_archive_directory_round_trips_and_is_optional() {
+        let mut bookmark = sftp("www", "box");
+        bookmark.archive_dir = Some(PathBuf::from("/mnt/keep/archives"));
+
+        let mut store = BookmarkStore::default();
+        store.upsert(bookmark);
+
+        let rendered = toml::to_string_pretty(&store).unwrap();
+        assert!(rendered.contains("archive_dir"), "{rendered}");
+        assert_eq!(
+            toml::from_str::<BookmarkStore>(&rendered).unwrap(),
+            store,
+            "what lazysync writes has to be what lazysync reads"
+        );
+
+        // A file from before the field existed.
+        let older: BookmarkStore = toml::from_str(
+            r#"
+            [[bookmark]]
+            name = "www"
+            protocol = "sftp"
+            host = "box"
+            "#,
+        )
+        .expect("an older file must still load");
+        assert_eq!(older.get("www").unwrap().archive_dir, None);
+
+        // And nothing is written for the connections that do not set one, so
+        // the file does not grow a line per bookmark for a feature most of
+        // them are not using.
+        let mut plain = BookmarkStore::default();
+        plain.upsert(sftp("plain", "box"));
+        assert!(
+            !toml::to_string_pretty(&plain)
+                .unwrap()
+                .contains("archive_dir"),
+            "an unset override must leave no trace"
+        );
     }
 
     #[test]

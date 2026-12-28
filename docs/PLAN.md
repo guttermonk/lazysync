@@ -748,6 +748,23 @@ here: the test printed `100444`. A certainty is worse than a hazard that needs
 an in-place editor pointed at an archive, so the option stays and the default
 inverts, and `tests/archives.rs` now asserts that a restored file is writable.
 
+**A connection can name its own store**, which was asked for after the first
+archive landed and is the one change here that touches `bookmarks.toml`.
+`archive_dir` is `Option<PathBuf>` with `default` and `skip_serializing_if`,
+because `Bookmark` is `deny_unknown_fields` and a required field would turn
+every file written before it into a parse error -- which loses the whole list
+and leaves only the built-in entry. Two tests pin it: a round trip, and an
+older file still loading.
+
+Splitting the store needed two things the single-store version did not.
+The archive list reads the union of the configured store and every directory
+any bookmark names, open or not, because an archive that is invisible unless
+the right connection happens to be open cannot be told apart from one that was
+lost. And **an archive is named by (store, id) rather than by id**: ids are
+unique only within a store -- `unique_id` can only see its own directory -- so
+one tree archived in the same second under two connections produces the same
+name twice. The test that caught it deleted the wrong archive.
+
 Two smaller findings. The walk shares `Planning` with the sync planner through
 a `Walked` sum type rather than getting a second in-flight struct, because what
 would have been duplicated is the stop key's grace period and the status line

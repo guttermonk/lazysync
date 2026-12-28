@@ -248,6 +248,8 @@ mod tests {
                 FieldId::RemotePath,
                 FieldId::LocalPath,
                 FieldId::SyncProfile,
+                // A path, and one lazysync writes to rather than reads from.
+                FieldId::ArchiveDir,
                 // Names a sync mode, not a credential.
                 FieldId::DefaultSync,
                 FieldId::SyncBrowse,

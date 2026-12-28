@@ -120,7 +120,12 @@ pub enum PromptKind {
     /// in later" is the folder-name practice this feature replaces.
     ArchiveNote { root: String },
     /// A correction to an archive's note, pre-filled with the old one.
-    EditArchiveNote { id: String },
+    ///
+    /// Carries the store as well as the id, because the two together are
+    /// what names an archive: a bookmark may keep its archives somewhere of
+    /// its own, and two stores can hold the same id -- the same tree archived
+    /// in the same second under two connections.
+    EditArchiveNote { store: PathBuf, id: String },
 }
 
 impl PromptKind {
@@ -168,7 +173,7 @@ impl PromptKind {
             Self::Rename { from } => Some(from),
             Self::Chmod { name } => Some(name),
             Self::ArchiveNote { root } => Some(root),
-            Self::EditArchiveNote { id } => Some(id),
+            Self::EditArchiveNote { id, .. } => Some(id),
         }
     }
 
@@ -324,7 +329,7 @@ pub enum Pending {
     /// the answer arrives a keystroke later, and resolving "whatever is
     /// selected now" at that point removes something the question never
     /// named.
-    DeleteArchive { id: String },
+    DeleteArchive { store: PathBuf, id: String },
     /// Nothing. The answer was "no" and no has no side effect.
     Nothing,
 }
@@ -467,6 +472,16 @@ pub struct App {
     /// runs. `None` leaves Enter doing nothing to files, which is the
     /// default; see [`crate::bookmarks::Bookmark::default_sync`].
     pub default_sync: Option<SyncMode>,
+
+    /// Where the open bookmark wants its archives, if it names a place.
+    ///
+    /// Held apart from `connection`, which exists to reopen a dropped
+    /// session and is therefore set only for connections that *have* one. A
+    /// `local` bookmark has no session and still gets to say where its
+    /// archives go, so the two cannot be the same field. Cleared when the
+    /// connection is closed, because the override's whole scope is "while
+    /// this bookmark is open".
+    bookmark_archive_dir: Option<PathBuf>,
 
     /// The bookmark the live connection was opened from.
     ///
@@ -661,6 +676,7 @@ impl App {
             transfer: None,
             active_profile: None,
             default_sync: None,
+            bookmark_archive_dir: None,
             connection: None,
             edit_request: None,
             retained_scratch: Vec::new(),
@@ -1490,6 +1506,7 @@ impl App {
         }
 
         self.active_profile = bookmark.sync_profile.clone();
+        self.bookmark_archive_dir = bookmark.archive_dir.clone();
         self.default_sync = bookmark.default_sync;
         self.sync_browse = bookmark.sync_browse || self.config.sync_browse.enabled;
         if self.sync_browse {
@@ -1544,6 +1561,7 @@ impl App {
         self.sync_browse = false;
         self.desynced = false;
         self.active_profile = None;
+        self.bookmark_archive_dir = None;
         self.default_sync = None;
         // Closing is a decision, so there is nothing left to keep alive and
         // nothing to reconnect to. Without this, the keepalive would go on
@@ -1581,6 +1599,7 @@ impl App {
         self.panes[1] = Pane::new(Box::new(LocalFs::new()), right, &self.config);
 
         self.active_profile = bookmark.sync_profile.clone();
+        self.bookmark_archive_dir = bookmark.archive_dir.clone();
         self.default_sync = bookmark.default_sync;
         // `config.sync_browse.enabled` applies only to a bookmark that named
         // both roots, where this is a pairing of two trees like any other.
@@ -1932,8 +1951,8 @@ impl App {
                     // archive is being taken against. The list says
                     // `(no note)`, and the note key fixes it later.
                     PromptKind::ArchiveNote { .. } => self.begin_archive(input.trim()),
-                    PromptKind::EditArchiveNote { id } => {
-                        self.set_archive_note(&id, input.trim());
+                    PromptKind::EditArchiveNote { store, id } => {
+                        self.set_archive_note(&store, &id, input.trim());
                     }
                 }
             }
@@ -3252,19 +3271,53 @@ impl App {
 
     // ── Archives ─────────────────────────────────────────────────────────
 
-    /// The store this configuration keeps archives in.
+    /// The store a new archive goes into.
     fn archive_store(&self) -> ArchiveStore {
-        ArchiveStore::from_config(&self.config.archive)
+        ArchiveStore::new(self.archive_dir())
     }
 
-    /// Where archives are kept, for the screen that lists them.
+    /// Where an archive taken *now* would go.
     ///
-    /// Shown for the reason the audit log shows its own path: the archives
-    /// are the largest thing lazysync writes, and somebody looking at this
-    /// screen is entitled to know which directory is holding them without
-    /// reading the config to find out.
+    /// The open bookmark's override, then `[archive] dir`. Shown in the
+    /// archive screen's header for the reason the audit log shows its own
+    /// path: archives are the largest thing lazysync writes, and somebody
+    /// looking at that screen should not have to read a config file to find
+    /// out which directory is filling up.
     pub fn archive_dir(&self) -> PathBuf {
-        self.config.archive.resolved_dir()
+        self.bookmark_archive_dir
+            .clone()
+            .unwrap_or_else(|| self.config.archive.resolved_dir())
+    }
+
+    /// Every store an archive could be in.
+    ///
+    /// The configured one, plus every directory any saved bookmark names --
+    /// whether or not that bookmark is open, and whether or not it is the one
+    /// in front of you. A per-connection override splits the store, and a
+    /// split store is only safe if the screen that lists archives lists all
+    /// of them: otherwise taking an archive under one connection and looking
+    /// for it under another finds nothing, which is indistinguishable from
+    /// having lost it.
+    ///
+    /// Deduplicated, because the common arrangement is several bookmarks
+    /// naming the same place, and an archive listed twice is an archive you
+    /// might delete twice.
+    fn archive_stores(&self) -> Vec<ArchiveStore> {
+        let mut dirs = vec![self.archive_dir(), self.config.archive.resolved_dir()];
+        dirs.extend(
+            self.store
+                .bookmarks
+                .iter()
+                .filter_map(|bookmark| bookmark.archive_dir.clone()),
+        );
+
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            if !seen.contains(&dir) {
+                seen.push(dir);
+            }
+        }
+        seen.into_iter().map(ArchiveStore::new).collect()
     }
 
     /// Take an archive of the focused pane's tree.
@@ -3423,7 +3476,10 @@ impl App {
 
     /// Flip the archive to complete, or clear away what was stopped.
     fn finish_archive(&mut self, meta: &archive::Meta, outcome: archive::write::Outcome) {
-        let store = self.archive_store();
+        // The store the copy was begun in, which is not re-derived: the
+        // override could have changed if anything had been able to reach the
+        // config while the walk was out.
+        let store = ArchiveStore::new(meta.store.clone());
 
         // A stopped copy is debris, not a short archive. The same call
         // `sync::transfer` makes about a partial file: half of something is
@@ -3481,15 +3537,18 @@ impl App {
         if let Err(e) = audit::append(&audit::Entry::archived(
             Utc::now(),
             &done.root.display().to_string(),
-            &done.id,
+            &store.path_of(&done.id).display().to_string(),
             &outcome,
         )) {
             tracing::warn!("the audit log could not be written: {e}");
         }
 
+        // The path rather than the id. The first thing anybody asks after
+        // their first archive is where it went, and this line is where they
+        // are looking when they ask it.
         let mut line = format!(
-            "archived {} \u{2014} {} files, {}",
-            done.id,
+            "archived to {} \u{2014} {} files, {}",
+            store.path_of(&done.id).display(),
             done.files,
             crate::ui::format_size(done.unshared_bytes())
         );
@@ -3525,21 +3584,31 @@ impl App {
     /// is its id. Nothing is remembered, so nothing can be remembered wrongly
     /// -- including after a plan that was built and then cancelled.
     fn restored_archive(&self, plan: &Plan) -> Option<String> {
-        let store = self.archive_dir();
-        plan.source_root
-            .strip_prefix(&store)
-            .ok()?
-            .components()
-            .next()
-            .map(|id| id.as_os_str().to_string_lossy().into_owned())
+        self.archive_stores().into_iter().find_map(|store| {
+            plan.source_root
+                .strip_prefix(store.dir())
+                .ok()?
+                .components()
+                .next()
+                .map(|id| id.as_os_str().to_string_lossy().into_owned())
+        })
     }
 
     /// Open the archive list.
     fn open_archives(&mut self) {
         // Read fresh, like the audit log: another lazysync, or a deletion
-        // done by hand in a file manager, both change this file while the
-        // screen is not looking at it.
-        self.archives = self.archive_store().list();
+        // done by hand in a file manager, both change these directories while
+        // the screen is not looking at them.
+        self.archives = self
+            .archive_stores()
+            .iter()
+            .flat_map(ArchiveStore::list)
+            .collect();
+        // One list across several stores, so the ordering has to be redone:
+        // each store sorted its own, and newest-first is a property of what
+        // is on screen rather than of any one directory.
+        self.archives
+            .sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.id.cmp(&b.id)));
         self.archive_cursor = 0;
         self.screen = Screen::Archives;
         self.status = if self.archives.is_empty() {
@@ -3584,6 +3653,7 @@ impl App {
                 Some(meta) => {
                     self.overlay = Overlay::Prompt(Prompt {
                         kind: PromptKind::EditArchiveNote {
+                            store: meta.store.clone(),
                             id: meta.id.clone(),
                         },
                         input: TextInput::new(meta.note.clone()),
@@ -3614,6 +3684,7 @@ impl App {
                             crate::ui::format_size(meta.unshared_bytes())
                         ),
                         Pending::DeleteArchive {
+                            store: meta.store.clone(),
                             id: meta.id.clone(),
                         },
                         Pending::Nothing,
@@ -3634,8 +3705,14 @@ impl App {
     }
 
     /// Correct an archive's note.
-    fn set_archive_note(&mut self, id: &str, note: &str) {
-        match self.archive_store().set_note(id, note) {
+    ///
+    /// The store is passed in rather than looked up from the id, because an
+    /// id is unique only within a store -- `Store::unique_id` can only see
+    /// its own directory. Two connections archiving one tree in the same
+    /// second into two stores produce the same name twice, and a lookup by
+    /// id alone would then act on whichever came first in the list.
+    fn set_archive_note(&mut self, store: &Path, id: &str, note: &str) {
+        match ArchiveStore::new(store.to_path_buf()).set_note(id, note) {
             Ok(()) => {
                 // Re-read rather than patched in place: the list is a copy of
                 // what is on disk, and the one on disk is what a restore will
@@ -3654,8 +3731,8 @@ impl App {
     }
 
     /// Delete an archive, once the dialog has been answered.
-    fn delete_archive(&mut self, id: &str) {
-        let store = self.archive_store();
+    fn delete_archive(&mut self, store: &Path, id: &str) {
+        let store = ArchiveStore::new(store.to_path_buf());
 
         // Read before the removal, because the entry is what the log records
         // and in a moment there will be nothing to read it from.
@@ -3745,7 +3822,7 @@ impl App {
             return;
         }
 
-        let tree = self.archive_store().tree_of(&meta.id);
+        let tree = ArchiveStore::new(meta.store.clone()).tree_of(&meta.id);
         self.panes[0].replace_vfs(Box::new(LocalFs::new()));
         self.panes[0].navigate_to(meta.root.clone());
         self.panes[1].replace_vfs(Box::new(LocalFs::new()));
@@ -4348,7 +4425,7 @@ impl App {
                 self.status = format!("{} does not exist on the other side", path.display());
             }
 
-            Pending::DeleteArchive { id } => self.delete_archive(&id),
+            Pending::DeleteArchive { store, id } => self.delete_archive(&store, &id),
             Pending::DeleteBookmark { name } => {
                 self.store.remove(&name);
                 // Take the stored password with it, so deleting a connection

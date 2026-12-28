@@ -530,11 +530,20 @@ stated rather than left to be discovered:
   returns a tree of `0444` files — recovered and uneditable.
 
 Archives live under `$XDG_DATA_HOME/lazysync/archives`, one directory each,
-holding `meta.json` and a `tree/`. **The note is inside the archive**, which
-is the whole of why deleting one cannot strand it: there is no index to
-rewrite and no sidecar to orphan. Creating and deleting an archive are both
-recorded in the audit log, and a restore is recorded as `restore from <id>`
-rather than as the pull it mechanically is.
+holding `meta.json` and a `tree/`. `[archive] dir` moves that, and a
+connection can override it with **Archive dir** in its form — for the one tree
+worth keeping on a bigger disk while everything else stays in the default
+store. The override applies while that connection is open, and **the list
+reads every store any bookmark names**, open or not: a split store is only
+safe if nothing can hide in it. The status line and the audit log both name
+the full path an archive was written to, so "where did it go" is answerable
+after the fact.
+
+**The note is inside the archive**, which is the whole of why deleting one
+cannot strand it: there is no index to rewrite and no sidecar to orphan.
+Creating and deleting an archive are both recorded in the audit log, and a
+restore is recorded as `restore from <id>` rather than as the pull it
+mechanically is.
 
 An archive that was stopped part way is marked `INCOMPLETE` and cannot be
 restored. Half a tree is not a smaller archive, and offering it as a restore

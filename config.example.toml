@@ -358,6 +358,12 @@ conflict_suffix = ".lazysync-conflict"
 # containing the archives would copy every earlier one into the newest, double
 # on every run, and then be synced by the next mirror. lazysync refuses that
 # rather than producing it.
+#
+# A single connection can override this with `archive_dir` in bookmarks.toml
+# (the "Archive dir" row in its form), for the one tree worth keeping on a
+# bigger disk. The override holds while that connection is open; the archive
+# list reads this directory *and* every one any bookmark names, so splitting
+# the store cannot make an archive invisible.
 dir = ""
 
 # Hardlink files that have not changed since the newest complete archive of the

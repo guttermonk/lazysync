@@ -38,6 +38,7 @@ pub enum FieldId {
     RemotePath,
     LocalPath,
     SyncProfile,
+    ArchiveDir,
     DefaultSync,
     SyncBrowse,
     RememberPassword,
@@ -324,6 +325,19 @@ impl ConnectionForm {
                 )),
                 placeholder: "none",
                 hint: "A [profiles.<name>] entry in config.toml.",
+            },
+            Field {
+                id: FieldId::ArchiveDir,
+                label: "Archive dir",
+                value: Value::Text(TextInput::new(
+                    bookmark
+                        .archive_dir
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                )),
+                placeholder: "the [archive] dir in config.toml",
+                hint: "Where archives of this connection's trees go. The list shows every store.",
             },
             Field {
                 id: FieldId::DefaultSync,
@@ -644,6 +658,7 @@ impl ConnectionForm {
     fn apply_common(&self, bookmark: &mut Bookmark) {
         bookmark.local_path = non_empty(self.text(FieldId::LocalPath)).map(PathBuf::from);
         bookmark.sync_profile = non_empty(self.text(FieldId::SyncProfile));
+        bookmark.archive_dir = non_empty(self.text(FieldId::ArchiveDir)).map(PathBuf::from);
         // `from_name` returns `None` for "off", which is the same `None` an
         // unset connection has -- so the two states cannot drift apart.
         bookmark.default_sync = SyncMode::from_name(self.text(FieldId::DefaultSync));
@@ -1041,6 +1056,26 @@ mod tests {
 
         let bookmark = form.to_bookmark().unwrap();
         assert_eq!(bookmark.local_path, Some(PathBuf::from("/home/greg/proj")));
+    }
+
+    /// The override is per connection, so it has to survive the form that
+    /// edits one -- and an empty box has to mean "use the configured store"
+    /// rather than an empty path.
+    #[test]
+    fn an_archive_directory_survives_a_save_and_an_empty_one_means_the_default() {
+        let mut form = ConnectionForm::new(false);
+        set(&mut form, FieldId::Name, "www");
+        set(&mut form, FieldId::Host, "box");
+        set(&mut form, FieldId::ArchiveDir, "/mnt/keep/archives");
+
+        let bookmark = form.to_bookmark().unwrap();
+        assert_eq!(
+            bookmark.archive_dir,
+            Some(PathBuf::from("/mnt/keep/archives"))
+        );
+
+        set(&mut form, FieldId::ArchiveDir, "   ");
+        assert_eq!(form.to_bookmark().unwrap().archive_dir, None);
     }
 
     #[test]

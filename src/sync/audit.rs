@@ -177,10 +177,16 @@ impl Entry {
     /// the archive, which is still sitting in the store to be listed. Writing
     /// twelve hundred `transferred` lines into one log line would bury the
     /// one file that could not be read.
+    /// `destination` is the archive's **path**, not its id. "Where did it
+    /// save it" is the first question an archive raises, and the log is one
+    /// of the two places that can still answer it after the status line has
+    /// scrolled away -- the other being the archive list. An id alone would
+    /// be an answer you have to already know how to resolve, and with a
+    /// bookmark able to name its own store it is not even unique.
     pub fn archived(
         at: DateTime<Utc>,
         root: &str,
-        id: &str,
+        path: &str,
         outcome: &crate::archive::write::Outcome,
     ) -> Self {
         Self {
@@ -199,7 +205,7 @@ impl Entry {
             }
             .into(),
             source: root.to_owned(),
-            destination: id.to_owned(),
+            destination: path.to_owned(),
             applied: outcome.files,
             failed: outcome.failures.len(),
             skipped: outcome.symlinks_skipped,
@@ -231,7 +237,7 @@ impl Entry {
             at,
             mode: "archive delete".into(),
             engine: "none".into(),
-            source: meta.id.clone(),
+            source: meta.store.join(&meta.id).display().to_string(),
             destination: meta.root.display().to_string(),
             applied: meta.files,
             failed: 0,

@@ -38,6 +38,11 @@ pub fn draw(
     area: Rect,
     hits: &mut HitMap,
 ) {
+    // Where a *new* archive would go, which is what the header names. The
+    // list below it may well be wider than that one directory: a bookmark can
+    // keep its archives somewhere of its own, and this screen reads every
+    // store any bookmark names so that none of them can hide.
+    let writing_to = app.archive_dir();
     let palette = &app.palette;
 
     let [header, body, detail, footer] = Layout::vertical([
@@ -57,7 +62,7 @@ pub fn draw(
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                app.archive_dir().display().to_string(),
+                writing_to.display().to_string(),
                 Style::default().fg(palette.dim),
             ),
         ])),
@@ -116,12 +121,18 @@ pub fn draw(
 
     hits.rows(inner, state.offset(), archives.len(), Target::ArchiveEntry);
 
-    draw_detail(frame, archives.get(cursor), palette, detail);
+    draw_detail(frame, archives.get(cursor), &writing_to, palette, detail);
     draw_footer(frame, palette, app.keymaps.get(Mode::Archives), footer);
 }
 
 /// What the selected archive is a copy of, and what it cost.
-fn draw_detail(frame: &mut Frame<'_>, meta: Option<&Meta>, palette: &Palette, area: Rect) {
+fn draw_detail(
+    frame: &mut Frame<'_>,
+    meta: Option<&Meta>,
+    writing_to: &std::path::Path,
+    palette: &Palette,
+    area: Rect,
+) {
     let Some(meta) = meta else {
         return;
     };
@@ -142,6 +153,16 @@ fn draw_detail(frame: &mut Frame<'_>, meta: Option<&Meta>, palette: &Palette, ar
             Style::default().fg(palette.fg),
         )),
     ];
+
+    // Said only when it is not where new archives are going, since otherwise
+    // it repeats the header -- and a line that is always there is a line
+    // nobody reads when it matters.
+    if meta.store != writing_to {
+        lines.push(Line::from(Span::styled(
+            format!("  kept in {}", meta.store.display()),
+            Style::default().fg(palette.dim),
+        )));
+    }
 
     if meta.linked > 0 {
         lines.push(Line::from(Span::styled(
@@ -248,6 +269,7 @@ mod tests {
             dedup_unavailable: None,
             symlinks_skipped: 0,
             complete: true,
+            store: PathBuf::from("/home/greg/.local/share/lazysync/archives"),
         }
     }
 
