@@ -179,6 +179,19 @@ pub struct Capabilities {
     /// file. Where the rename cannot overwrite, that has to become a
     /// three-step swap instead -- see `executor::transfer`.
     pub atomic_overwrite_rename: bool,
+    /// Whether reading a whole file costs a disk read rather than a download.
+    ///
+    /// What it decides is whether `compare.method = "checksum"` can be
+    /// honoured. Hashing means reading every byte of both sides, which on a
+    /// local pair is two disk reads and against a server is a full download
+    /// of the tree you were about to upload *to* -- paid before a single
+    /// byte moves, to decide what to move. That is a trade worth offering
+    /// per row, on demand, and not one to make silently for a whole tree.
+    ///
+    /// So a remote pair degrades to the timestamp comparison and the plan
+    /// says why. See `sync::compare::Comparator::new`.
+    pub cheap_reads: bool,
+
     /// Coarsest timestamp this backend can represent, in seconds.
     ///
     /// Not cosmetic: comparing a 1-second-granularity SFTP server against a

@@ -232,6 +232,11 @@ impl Vfs for RcloneFs {
             set_mtime: false,
             mode: false,
             symlinks: false,
+            // Every read runs `rclone cat`, which fetches the object. A
+            // remote that *could* produce a digest server-side -- S3's ETag,
+            // and rclone's own `hashsum` -- is the case `use_provider_hash`
+            // is reserved for; this flag is about reading the bytes here.
+            cheap_reads: false,
             // `rcat` writes a whole object from stdin; there is no append and
             // no ranged write, so a partial transfer restarts.
             ranged_writes: false,

@@ -60,6 +60,7 @@ impl Vfs for LocalFs {
             mode: cfg!(unix),
             symlinks: true,
             ranged_writes: true,
+            cheap_reads: true,
             // POSIX rename(2) replaces the target atomically.
             atomic_overwrite_rename: true,
             // Local filesystems are finer than this, but claiming 1s rather

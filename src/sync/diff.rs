@@ -168,6 +168,18 @@ pub fn plan_with_filters(
         built.caveats.extend(mode_caveat);
     }
 
+    // Said whether or not anything is being written, unlike the two above:
+    // these are about the *comparison*, and a plan with no rows is exactly
+    // when "nothing to do" needs to be read as "nothing to do, by this rule"
+    // -- an empty plan produced by a weaker check than the one configured is
+    // the silence worth breaking.
+    built.caveats.extend(comparator.checksum_refused());
+    if built.unhashed > 0 {
+        built.caveats.push(
+            "some files could not be read to hash; those rows were compared by size and time",
+        );
+    }
+
     built.sort();
     built
 }
@@ -445,11 +457,51 @@ fn walk(
             }
             (EntryKind::File, Some(EntryKind::File)) => {
                 let other = counterpart.expect("matched Some above");
-                // Checksums are not computed here: hashing both sides of a
-                // whole tree while the UI waits would freeze it. The window
-                // offers `c` to re-check selected rows, which is where the
-                // reading belongs.
-                let reason = comparator.compare(entry, other, None);
+
+                // Read only where the answer is in doubt. A size difference
+                // is conclusive on its own, so hashing a pair that differs in
+                // length would be paying for an answer already given -- and
+                // on a deploy hop the same-size set is a small fraction of
+                // the tree.
+                //
+                // This is also the only place the reading *can* happen: the
+                // question it settles is what goes into the plan. The walk is
+                // on a worker thread, reports through `progress`, and is
+                // cancellable between chunks; `compare()` is called while the
+                // window draws, which is why it takes digests rather than
+                // computing them.
+                let digests = if comparator.hashes() && entry.size == other.size {
+                    let source_path = source_dir.join(&entry.name);
+                    let dest_path = dest_dir.join(&other.name);
+
+                    match (
+                        digest(source, &source_path, progress),
+                        digest(dest, &dest_path, progress),
+                    ) {
+                        (Ok(a), Ok(b)) => Some((a, b)),
+                        // Unreadable, or gone between the listing and the
+                        // read. The row falls back to the weaker comparison
+                        // and the plan says once that some rows did -- rather
+                        // than claiming a checksum nobody computed, or
+                        // refusing two thousand files over one permission
+                        // bit.
+                        (a, b) => {
+                            for failure in [a, b].into_iter().filter_map(Result::err) {
+                                tracing::debug!("not hashed: {failure}");
+                            }
+                            built.unhashed += 1;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let reason = comparator.compare(
+                    entry,
+                    other,
+                    digests.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
+                );
 
                 // No caveat here any more. What the backend cannot preserve
                 // is the same sentence for every one of these rows, so it is
@@ -522,6 +574,47 @@ fn walk(
     Flow::Continue
 }
 
+/// Hash a file, a chunk at a time, stopping if the walk is cancelled.
+///
+/// Chunked rather than read whole: a hash is the one part of planning that
+/// can take seconds on a single file, and a walk that could not be stopped
+/// inside one would be the frozen application `progress` exists to prevent.
+/// The chunk is [`transfer::CHUNK`], which is the size the executor already
+/// reads with.
+fn digest(fs: &mut dyn Vfs, path: &Path, progress: &mut dyn Progress) -> Result<String, VfsError> {
+    use sha2::{Digest, Sha256};
+
+    let mut handle = fs.open_read(path, 0)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; super::transfer::CHUNK];
+
+    loop {
+        if progress.keep_going() == Flow::Cancel {
+            // The walk is ending and the digest is not wanted. Returned as
+            // an error rather than a partial hash, which would compare as a
+            // difference and put a row in a plan that is about to be thrown
+            // away. The walk's own cancel check ends it a moment later; this
+            // one only stops the reading.
+            return Err(VfsError::Io {
+                context: format!("hashing {}", path.display()),
+                source: std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled"),
+            });
+        }
+
+        let read = handle.read(&mut buffer).map_err(|e| VfsError::Io {
+            context: format!("hashing {}", path.display()),
+            source: e,
+        })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+
+    handle.finish()?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 /// Whether an entry is excluded because dotfiles are hidden.
 ///
 /// Tied to the browser's own `show_hidden` so that what you see is what gets
@@ -592,7 +685,7 @@ mod tests {
 
     /// Write `content` to `path`, with a fixed mtime so comparisons are
     /// deterministic rather than depending on how fast the test ran.
-    fn write(path: &Path, content: &str, epoch: i64) {
+    pub(super) fn write(path: &Path, content: &str, epoch: i64) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
@@ -600,13 +693,13 @@ mod tests {
         filetime::set_file_mtime(path, FileTime::from_unix_time(epoch, 0)).unwrap();
     }
 
-    struct Trees {
+    pub(super) struct Trees {
         _dir: TempDir,
-        left: PathBuf,
-        right: PathBuf,
+        pub(super) left: PathBuf,
+        pub(super) right: PathBuf,
     }
 
-    fn trees() -> Trees {
+    pub(super) fn trees() -> Trees {
         let dir = tempfile::tempdir().unwrap();
         let left = dir.path().join("left");
         let right = dir.path().join("right");
@@ -1656,5 +1749,198 @@ mod tests {
             .dest(),
             0
         );
+    }
+}
+
+#[cfg(test)]
+mod checksums {
+    use std::{fs, path::Path};
+
+    use filetime::FileTime;
+
+    use super::{
+        tests::{trees, write},
+        *,
+    };
+    use crate::{
+        config::{CompareMethod, Config},
+        sync::compare::{Method, Reason},
+        vfs::LocalFs,
+    };
+
+    fn config(method: CompareMethod) -> Config {
+        let mut config = Config::default();
+        config.compare.method = method;
+        config
+    }
+
+    fn plan_both(left: &Path, right: &Path, config: &Config) -> Plan {
+        let mut source = LocalFs::new();
+        let mut dest = LocalFs::new();
+        plan(
+            Endpoint {
+                fs: &mut source,
+                root: left,
+                label: "local".into(),
+            },
+            Endpoint {
+                fs: &mut dest,
+                root: right,
+                label: "remote".into(),
+            },
+            Direction {
+                source: 0,
+                delete_extraneous: false,
+            },
+            config,
+        )
+    }
+
+    /// The reported bug, as a fixture.
+    ///
+    /// Two trees maintained independently have no shared timeline, so an
+    /// mtime compared *between* them is not evidence. A same-size edit whose
+    /// timestamps land in the same second is judged identical by
+    /// `size+mtime` and silently left out of the plan -- which is what
+    /// omitted two genuinely changed files from a deploy preview.
+    #[test]
+    fn a_same_size_same_second_edit_is_found_by_checksum_and_missed_without_it() {
+        let t = trees();
+        // Same length, same second, different content.
+        write(&t.left.join("index.php"), "<?php $a = 1; ?>", 1_700_000_000);
+        write(
+            &t.right.join("index.php"),
+            "<?php $a = 2; ?>",
+            1_700_000_000,
+        );
+
+        let missed = plan_both(&t.left, &t.right, &config(CompareMethod::SizeMtime));
+        assert!(
+            missed.rows.iter().all(|row| !row.writes()),
+            "the bug being closed: size+mtime sees nothing to do"
+        );
+
+        let found = plan_both(&t.left, &t.right, &config(CompareMethod::Checksum));
+        assert_eq!(found.method, Method::Checksum, "{:?}", found.caveats);
+
+        let row = found
+            .rows
+            .iter()
+            .find(|row| row.path == Path::new("index.php"))
+            .expect("the changed file is in the plan");
+        assert_eq!(row.reason, Reason::ChecksumDiffers);
+        assert!(row.writes(), "and it would be transferred");
+    }
+
+    /// The other direction, which is what stops checksum being a worse
+    /// default: identical content with unrelated timestamps is *not* copied.
+    #[test]
+    fn identical_content_with_different_timestamps_is_left_alone() {
+        let t = trees();
+        write(&t.left.join("style.css"), "body{}", 1_700_000_000);
+        write(&t.right.join("style.css"), "body{}", 1_600_000_000);
+
+        let plan = plan_both(&t.left, &t.right, &config(CompareMethod::Checksum));
+
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.path == Path::new("style.css"))
+            .expect("the file is in the plan as a skipped row");
+        assert_eq!(row.reason, Reason::ChecksumMatches);
+        assert!(
+            !row.writes(),
+            "a year of clock difference is not a difference in the file"
+        );
+    }
+
+    /// Hashing is only worth it where size cannot answer, so a pair of
+    /// different lengths is never read.
+    #[test]
+    fn files_of_different_sizes_are_not_hashed() {
+        let t = trees();
+        write(&t.left.join("a.txt"), "longer content", 1_700_000_000);
+        write(&t.right.join("a.txt"), "short", 1_700_000_000);
+
+        // Unreadable, so any attempt to hash it would fail and be counted.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(t.left.join("a.txt"), fs::Permissions::from_mode(0o000)).unwrap();
+        }
+
+        let plan = plan_both(&t.left, &t.right, &config(CompareMethod::Checksum));
+
+        assert_eq!(plan.unhashed, 0, "a size difference is already conclusive");
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.path == Path::new("a.txt"))
+            .expect("the row is there");
+        assert_eq!(row.reason, Reason::SizeDiffers);
+    }
+
+    /// A file that cannot be read degrades its own row and says so once,
+    /// rather than claiming a checksum or refusing the whole plan.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_file_degrades_its_row_and_is_counted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = trees();
+        write(
+            &t.left.join("secret.php"),
+            "<?php $a = 1; ?>",
+            1_700_000_000,
+        );
+        write(
+            &t.right.join("secret.php"),
+            "<?php $a = 2; ?>",
+            1_700_000_000,
+        );
+        write(&t.left.join("plain.php"), "one", 1_700_000_000);
+        write(&t.right.join("plain.php"), "two", 1_700_000_000);
+        fs::set_permissions(t.left.join("secret.php"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let plan = plan_both(&t.left, &t.right, &config(CompareMethod::Checksum));
+
+        assert_eq!(plan.unhashed, 1);
+        assert!(
+            plan.caveats
+                .iter()
+                .any(|c| c.contains("could not be read to hash")),
+            "the weaker check has to be admitted: {:?}",
+            plan.caveats
+        );
+
+        // The row is still there, compared the only way left.
+        let row = plan
+            .rows
+            .iter()
+            .find(|row| row.path == Path::new("secret.php"))
+            .expect("nothing disappears");
+        assert_eq!(row.reason, Reason::SameSizeAndTime);
+
+        // And the readable pair is still compared properly.
+        let other = plan
+            .rows
+            .iter()
+            .find(|row| row.path == Path::new("plain.php"))
+            .expect("the other file is unaffected");
+        assert_eq!(other.reason, Reason::ChecksumDiffers);
+    }
+
+    /// Size and mtime stay the default: nothing is read unless asked for.
+    #[test]
+    fn the_default_plan_hashes_nothing() {
+        let t = trees();
+        write(&t.left.join("a.txt"), "same", 1_700_000_000);
+        write(&t.right.join("a.txt"), "same", 1_700_000_000);
+
+        let plan = plan_both(&t.left, &t.right, &Config::default());
+
+        assert_eq!(plan.method, Method::SizeMtime);
+        assert!(plan.caveats.is_empty(), "{:?}", plan.caveats);
+        let _ = FileTime::from_unix_time(0, 0);
     }
 }

@@ -219,6 +219,10 @@ impl Protocol {
                 mode: cfg!(unix),
                 symlinks: true,
                 ranged_writes: true,
+                // The only backend where hashing a tree is a disk read
+                // rather than a download, which is what decides whether
+                // `compare.method = "checksum"` can be honoured.
+                cheap_reads: true,
                 // POSIX rename(2) replaces the target atomically.
                 atomic_overwrite_rename: true,
                 mtime_granularity_secs: 1,
@@ -234,6 +238,7 @@ impl Protocol {
                 mode: true,
                 symlinks: true,
                 ranged_writes: true,
+                cheap_reads: false,
                 // SFTP's rename refuses an existing target: OpenSSH answers
                 // SSH_FX_PERMISSION_DENIED rather than replacing it.
                 atomic_overwrite_rename: false,
@@ -250,6 +255,7 @@ impl Protocol {
                 set_mtime: false,
                 mode: false,
                 symlinks: false,
+                cheap_reads: false,
                 // REST before STOR is widely supported, which is what resuming
                 // an upload needs.
                 ranged_writes: true,
@@ -279,6 +285,7 @@ impl Protocol {
                 mode: false,
                 symlinks: false,
                 ranged_writes: false,
+                cheap_reads: false,
                 atomic_overwrite_rename: true,
                 mtime_granularity_secs: 1,
             },
@@ -292,6 +299,7 @@ impl Protocol {
                 mode: false,
                 symlinks: false,
                 ranged_writes: false,
+                cheap_reads: false,
                 atomic_overwrite_rename: true,
                 mtime_granularity_secs: 1,
             },
@@ -307,6 +315,7 @@ impl Protocol {
                 mode: false,
                 symlinks: false,
                 ranged_writes: false,
+                cheap_reads: false,
                 atomic_overwrite_rename: true,
                 mtime_granularity_secs: 1,
             },
@@ -318,6 +327,7 @@ impl Protocol {
                 set_mtime: true,
                 mode: false,
                 symlinks: false,
+                cheap_reads: false,
                 ranged_writes: true,
                 atomic_overwrite_rename: true,
                 mtime_granularity_secs: 1,

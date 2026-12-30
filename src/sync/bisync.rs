@@ -756,6 +756,7 @@ mod tests {
             mode: true,
             symlinks: true,
             ranged_writes: true,
+            cheap_reads: true,
             atomic_overwrite_rename: true,
             mtime_granularity_secs: 1,
         }

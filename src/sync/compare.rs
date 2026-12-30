@@ -191,6 +191,9 @@ impl Method {
 #[derive(Debug, Clone, Copy)]
 pub struct Comparator {
     method: Method,
+    /// What the config asked for, kept only so the plan can say when the
+    /// answer it got was weaker.
+    asked_for_checksum: bool,
     /// Seconds within which two timestamps count as equal.
     tolerance: i64,
     /// Whether a timestamp comparison can mean anything here. See
@@ -237,20 +240,25 @@ impl Comparator {
         let timestamps_available = times_reported && dest.set_mtime;
         let times_reported_but_not_preservable = times_reported && !dest.set_mtime;
 
+        // Hashing means reading every byte of both sides. On a local pair
+        // that is two disk reads; against a server it is a full download of
+        // the tree you were about to upload *to*, paid before a single byte
+        // moves, to decide what to move. So `checksum` is honoured where
+        // both sides can be read cheaply and degrades where they cannot --
+        // and the plan says which, because a header reading `compare:
+        // size+mtime` when `checksum` was configured is a question, not an
+        // answer.
+        //
+        // The per-row `c` key is where reading a *remote* file to hash it
+        // belongs: a few rows somebody picked, rather than a tree nobody was
+        // asked about.
+        let hashable = source.cheap_reads && dest.cheap_reads;
+
         // A backend with no timestamps cannot be compared by timestamp, so
         // `size_mtime` degrades to `size` rather than silently treating a
         // missing mtime as a difference.
         let method = match config.method {
-            // **`checksum` degrades, because nothing hashes anything yet.**
-            //
-            // `compare` is only ever called with `None` for its digests, so a
-            // `Method::Checksum` comparator falls through to the timestamp
-            // path on every row -- while the window's header says
-            // `compare: checksum`. That header is a claim about what was
-            // checked, and this program's whole argument is that such claims
-            // are true. So the method reported is the one actually used, and
-            // the config documents `checksum` as not yet implemented rather
-            // than as a stronger check nobody performed.
+            CompareMethod::Checksum if hashable => Method::Checksum,
             CompareMethod::Checksum if timestamps_available => Method::SizeMtime,
             CompareMethod::Checksum => Method::SizeOnly,
             CompareMethod::SizeOnly => Method::SizeOnly,
@@ -260,10 +268,34 @@ impl Comparator {
 
         Self {
             method,
+            asked_for_checksum: matches!(config.method, CompareMethod::Checksum),
             tolerance: configured.max(granularity),
             timestamps_available,
             times_reported_but_not_preservable,
         }
+    }
+
+    /// Whether the walk has to read both sides to answer.
+    ///
+    /// Asked by `sync::diff` before it opens anything, so that a plan built
+    /// by any other method costs no reads at all.
+    pub const fn hashes(&self) -> bool {
+        matches!(self.method, Method::Checksum)
+    }
+
+    /// Why `checksum` was asked for and not performed, if that happened.
+    ///
+    /// One sentence for the whole plan rather than a mark on every row: it is
+    /// a fact about the pair of backends, and the same words would otherwise
+    /// appear two thousand times.
+    pub const fn checksum_refused(&self) -> Option<&'static str> {
+        if self.asked_for_checksum && !matches!(self.method, Method::Checksum) {
+            return Some(
+                "checksum was asked for, but a remote tree cannot be hashed without downloading \
+                 it, so size and time were compared instead",
+            );
+        }
+        None
     }
 
     pub const fn method(&self) -> Method {
@@ -349,6 +381,8 @@ mod tests {
     use super::*;
     use crate::vfs::EntryKind;
 
+    /// A local-filesystem-shaped backend: everything available, including the
+    /// cheap reads that make hashing affordable.
     fn caps(mtime: bool, granularity: u64) -> Capabilities {
         Capabilities {
             mtime,
@@ -356,19 +390,29 @@ mod tests {
             mode: true,
             symlinks: true,
             ranged_writes: true,
+            cheap_reads: true,
             atomic_overwrite_rename: true,
             mtime_granularity_secs: granularity,
         }
+    }
+
+    /// The same, over a network: every read is a download.
+    fn remote(mut caps: Capabilities) -> Capabilities {
+        caps.cheap_reads = false;
+        caps
     }
 
     fn local() -> Capabilities {
         caps(true, 1)
     }
 
+    /// No timestamps, and over a network -- both reasons a comparison
+    /// degrades, in one backend.
     fn s3() -> Capabilities {
-        caps(false, 1)
+        remote(caps(false, 1))
     }
 
+    /// A local filesystem with a coarse clock: still cheap to read.
     fn fat() -> Capabilities {
         caps(true, 2)
     }
@@ -377,7 +421,7 @@ mod tests {
     fn ftp() -> Capabilities {
         Capabilities {
             set_mtime: false,
-            ..caps(true, 1)
+            ..remote(caps(true, 1))
         }
     }
 
@@ -560,28 +604,63 @@ mod tests {
         assert!(!reason.differs());
     }
 
-    /// **`compare.method = "checksum"` does not report a checksum**, because
-    /// nothing computes one: `compare` is only ever called with `None` for its
-    /// digests. Reporting `Method::Checksum` would put `compare: checksum` in
-    /// the window's header for a comparison made by size and timestamp, and
-    /// that header is a claim about what was actually checked.
-    ///
-    /// So it degrades like every other unavailable rule, and the config says
-    /// the feature is not implemented rather than offering a stronger check
-    /// nobody performs.
+    /// `checksum` is honoured between two backends that can be read cheaply,
+    /// which today means two local trees.
     #[test]
-    fn asking_for_a_checksum_does_not_claim_one_was_used() {
+    fn a_local_pair_is_compared_by_checksum_when_asked() {
         let c = Comparator::new(&config(CompareMethod::Checksum, 2), local(), local());
-        assert_eq!(
-            c.method(),
-            Method::SizeMtime,
-            "no hashing exists, so the reported rule must be the one applied"
+
+        assert_eq!(c.method(), Method::Checksum);
+        assert!(c.hashes(), "the walk has to know to read both sides");
+        assert!(
+            c.checksum_refused().is_none(),
+            "nothing was refused, so there is nothing to explain"
+        );
+    }
+
+    /// **And degrades where a read is a download**, saying so.
+    ///
+    /// Hashing a remote tree means fetching every byte of the side you were
+    /// about to upload *to*, before anything moves. The window's header is a
+    /// claim about what was checked, so it reports the rule actually applied
+    /// -- and the plan carries the reason, because a header reading
+    /// `size+mtime` under a config saying `checksum` is a question rather
+    /// than an answer.
+    #[test]
+    fn a_remote_pair_degrades_and_says_why() {
+        let c = Comparator::new(
+            &config(CompareMethod::Checksum, 2),
+            local(),
+            remote(local()),
+        );
+
+        assert_eq!(c.method(), Method::SizeMtime);
+        assert!(!c.hashes());
+        assert!(
+            c.checksum_refused()
+                .is_some_and(|why| why.contains("downloading")),
+            "the degrade has to explain itself: {:?}",
+            c.checksum_refused()
         );
 
         // And against a destination with no usable timestamps it degrades
         // further, exactly as `size_mtime` does.
         let c = Comparator::new(&config(CompareMethod::Checksum, 2), local(), s3());
         assert_eq!(c.method(), Method::SizeOnly);
+        assert!(c.checksum_refused().is_some());
+    }
+
+    /// Nothing is refused when nothing was asked for, so an ordinary plan
+    /// carries no sentence about checksums.
+    #[test]
+    fn size_mtime_plans_say_nothing_about_hashing() {
+        let c = Comparator::new(
+            &config(CompareMethod::SizeMtime, 2),
+            local(),
+            remote(local()),
+        );
+        assert_eq!(c.method(), Method::SizeMtime);
+        assert!(c.checksum_refused().is_none());
     }
 
     /// The comparison itself is ready for when hashing arrives, so it keeps
@@ -594,6 +673,7 @@ mod tests {
     fn the_checksum_comparison_is_correct_for_when_hashing_lands() {
         let ready = Comparator {
             method: Method::Checksum,
+            asked_for_checksum: true,
             tolerance: 2,
             timestamps_available: true,
             times_reported_but_not_preservable: false,

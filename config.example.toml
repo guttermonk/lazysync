@@ -243,11 +243,28 @@ hide_command = []
 # How two files are judged same-or-different when building a plan.
 #   "size_mtime" -- fast, and right nearly always
 #   "size_only"  -- for remotes with no usable timestamp at all
-#   "checksum"   -- NOT YET: nothing hashes anything, so this degrades to
-#                   "size_mtime". It is accepted rather than rejected so a
-#                   config written for a later version still loads -- but the
-#                   window reports the rule it *actually* used, because that
-#                   header is a claim about what was checked.
+#   "checksum"   -- reads both files and compares SHA-256 digests. Honoured
+#                   between two local trees; against a remote it degrades to
+#                   "size_mtime" and the plan says why.
+#
+# **Use "checksum" when the two trees are maintained independently.** Between
+# a sandbox and the published site there is no shared timeline, so an mtime
+# compared *between* them is not evidence of anything: a same-size edit whose
+# timestamps happen to land in the same second reads as identical, and the
+# file is silently left out of the plan. That is not hypothetical -- it is how
+# two genuinely changed files went missing from a deploy preview.
+#
+# What it costs, measured on a 211 MB, 2605-file document root: 19 ms by
+# size+mtime, 6.8 seconds by checksum. Both sides are read in full, which is
+# why it is opt-in rather than the default -- and why it is refused against a
+# remote, where "read both sides" means downloading the tree you were about to
+# upload to, before anything moves, to decide what to move. The per-row `c`
+# key in the confirmation window is where that trade belongs: a few rows you
+# picked, not a tree nobody was asked about.
+#
+# Only pairs of the same size are hashed. A size difference is conclusive on
+# its own, so the expensive check runs exactly where size and time cannot
+# answer.
 #
 # "size_mtime" falls back to "size_only" by itself where a timestamp
 # comparison could not mean anything: when either side does not report an
@@ -267,7 +284,10 @@ method = "size_mtime"
 mtime_tolerance_secs = 2
 
 # Re-check rows the fast method calls ambiguous (equal size, equal mtime, but
-# a hash is available cheaply from the provider) using that hash.
+# a hash is available cheaply from the provider) using that hash. NOT YET:
+# `method = "checksum"` reads and hashes the files itself, which is a
+# different thing -- this one is about trusting a digest the server already
+# has (an S3 ETag, `rclone hashsum`), and nothing asks for one yet.
 use_provider_hash = true
 
 # ─── Transfers ───────────────────────────────────────────────────────────────

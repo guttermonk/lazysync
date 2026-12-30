@@ -838,7 +838,40 @@ path on the control channel, which is harmless; reproducing the failure needs
 a server that accepts the data connection first and refuses at completion,
 and that behaviour is the whole bug.
 
+**Checksum comparison, for the pairs where a timestamp means nothing.**
+`compare.method = "checksum"` had been declared and unimplemented since phase
+3: `compare()` was only ever called with `None` for its digests, so it
+degraded to `size+mtime` -- honestly, since the window reports the rule
+actually used, but it degraded. What made it worth building was the case it
+was always for: two trees maintained independently, where an mtime compared
+*between* them is not evidence of anything. A same-size edit landing in the
+same second reads as identical and the file never appears in the plan. That
+is a reported failure, not a hypothetical one.
+
+Three decisions shaped it. **The hashing happens in the walk**, not in the
+executor as an older comment proposed: the question it settles is what goes
+*into* a plan, and the walk is already threaded, already reports progress and
+is already cancellable. The comment's real concern was `compare()`, which is
+called while the window draws -- that is why it takes digests rather than
+computing them, and that stays true.
+
+**Only same-size pairs are read**, because a size difference is conclusive on
+its own, which keeps the cost proportional to the ambiguous set rather than
+the tree. Measured on a 211 MB document root of 2605 files: 19 ms by
+size+mtime, 6.8 seconds by checksum.
+
+**And it is a capability, not a protocol check.** `Capabilities::cheap_reads`
+says whether reading a whole file costs a disk read or a download; the
+comparator already decides degradation from capabilities, which is how
+`set_mtime` decides whether timestamps mean anything. Against a remote,
+`checksum` still degrades -- hashing there means fetching the entire
+destination tree before a byte moves -- but the plan now carries the reason,
+because a header reading `size+mtime` under a config saying `checksum` is a
+question rather than an answer. The per-row `c` key is where reading a remote
+file to hash it belongs, and remains the next piece of work.
+
 ## 11. Open questions
+
 
 1. **Protocol priority** — which do you actually use day to day? SFTP and FTP
    are in; S3, SMB and WebDAV are blocked rather than deprioritised (see the

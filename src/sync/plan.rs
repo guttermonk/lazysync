@@ -455,6 +455,14 @@ pub struct Plan {
     /// Caveats that genuinely differ per file -- a symlink, a type clash --
     /// stay on [`Row::caveat`], where they belong.
     pub caveats: Vec<&'static str>,
+
+    /// How many same-size pairs could not be read to hash.
+    ///
+    /// Counted rather than listed: what the reader needs is whether the
+    /// header's `compare: checksum` applied to everything, and the paths
+    /// themselves are already in the rows. One caveat is raised when this is
+    /// non-zero -- see `sync::diff`.
+    pub unhashed: usize,
 }
 
 impl Plan {

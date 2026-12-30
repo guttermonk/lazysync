@@ -37,6 +37,16 @@ toml = "1.1"
 # deleted.
 serde_json = "1.0"
 
+# Content comparison, for `compare.method = "checksum"`.
+#
+# SHA-256 rather than a faster non-cryptographic hash: it was already in the
+# dependency graph, so it costs nothing new to build, and it is the one digest
+# every provider can also produce -- which is what `compare.use_provider_hash`
+# will need when a server's own checksum can be trusted instead of reading the
+# file. Both sides are hashed by lazysync in the same run today, so collision
+# resistance is not the property being relied on; being free is.
+sha2 = "0.10"
+
 # XDG paths
 dirs = "7.0"
 

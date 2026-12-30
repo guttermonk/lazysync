@@ -476,8 +476,27 @@ configured. Against a destination that cannot keep a modification time — FTP,
 whose `MFMT` is not part of the base protocol — `size+mtime` drops to `size`
 and rows read `same size, times not kept`. Comparing timestamps there would
 call the whole tree changed on every run; size alone lets a same-size edit
-slip through. `compare.method = "checksum"` is not yet an answer, since
-nothing hashes anything.
+slip through.
+
+**Between two trees maintained independently, an mtime is not evidence.** A
+sandbox and the site it deploys to share no timeline, so two files can differ
+in content while agreeing on size and landing in the same second — and
+`size+mtime` then calls them identical and leaves the file out of the plan
+entirely. `compare.method = "checksum"` reads both sides and compares SHA-256
+digests, which is the answer for that case:
+
+```toml
+[compare]
+method = "checksum"
+```
+
+Honoured between two local trees. Against a remote it degrades to
+`size+mtime` and the plan carries the reason, because hashing there means
+downloading the tree you were about to upload *to*, in full, before anything
+moves. Only same-size pairs are read — a size difference is already
+conclusive — and the cost on a 211 MB, 2605-file document root is 19 ms by
+size+mtime against 6.8 seconds by checksum. A file that cannot be read falls
+back to the timestamp comparison, and the plan says once that some rows did.
 
 ### Archives
 
