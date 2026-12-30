@@ -209,10 +209,12 @@ pub struct Row {
     /// Set when `safety.protect` matched this row's path.
     ///
     /// Excluded, and *kept* excluded: every way of including a row checks
-    /// this first. A rail that a keystroke can undo is a suggestion, and the
-    /// files people protect -- credentials, a document root's `.htaccess`,
-    /// anything the two trees differ in on purpose -- are exactly the ones
-    /// somebody would re-include at the end of a long day.
+    /// this first. No ordinary keystroke undoes it, and the files people
+    /// protect -- credentials, a document root's `.htaccess`, anything the
+    /// two trees differ in on purpose -- are exactly the ones somebody would
+    /// re-include at the end of a long day. The one way past it is
+    /// [`Row::overridden`], which is a separate key, a separate question and
+    /// a line in the audit log.
     ///
     /// The row is still shown. An excluded row says what was nearly done,
     /// which is the difference between this and an exclude rule.
@@ -221,6 +223,22 @@ pub struct Row {
     /// without "by what" sends somebody reading their whole config to find
     /// out which line they are arguing with.
     pub protected: Option<String>,
+
+    /// Set when a human overrode that, on this row, by name.
+    ///
+    /// The escape hatch for the case the list cannot anticipate: a pattern
+    /// that is right nine times out of ten and wrong today -- a bootstrap
+    /// file that genuinely has to deploy. Without one, the only way past a
+    /// protect list is to edit the config, and the habit that forms is
+    /// "disable protect when it is inconvenient", which is worse than any
+    /// single override.
+    ///
+    /// It is deliberately small and loud: one row, named in a question that
+    /// quotes the pattern, gone when the plan is. `protected` stays set, so
+    /// the row keeps its mark and `safety::check` can re-apply the rail to
+    /// every other row that matches without consulting anything but this
+    /// flag. It does not lift the pattern, and it does not outlive the plan.
+    pub overridden: bool,
 
     /// How a conflict is to be settled. `None` for every other action.
     ///
@@ -233,6 +251,17 @@ pub struct Row {
     /// row, because a silently-not-preserved mtime makes the *next* sync
     /// re-copy the file.
     pub caveat: Option<&'static str>,
+}
+
+impl Row {
+    /// Whether `safety.protect` is holding this row shut.
+    ///
+    /// The one question every mutator asks, so that "protected" and
+    /// "overridden" cannot be read in the right order in four places and the
+    /// wrong order in a fifth.
+    pub fn blocked_by_protect(&self) -> bool {
+        self.protected.is_some() && !self.overridden
+    }
 }
 
 /// One side's view of a file.
@@ -483,6 +512,13 @@ pub struct Plan {
     pub protect_patterns: usize,
     pub protected: usize,
 
+    /// How many of those a human overrode by name.
+    ///
+    /// Shown beside the other two. An override is the one event here that
+    /// somebody chose rather than configured, so a header reading `1
+    /// overridden` is the sentence the log will be read against afterwards.
+    pub overridden: usize,
+
     /// How many same-size pairs could not be read to hash.
     ///
     /// Counted rather than listed: what the reader needs is whether the
@@ -624,7 +660,7 @@ impl Plan {
     /// keystroke that silently does nothing reads as a broken key.
     pub fn toggle(&mut self, index: usize) -> bool {
         match self.rows.get_mut(index) {
-            Some(row) if row.protected.is_some() => false,
+            Some(row) if row.blocked_by_protect() => false,
             Some(row) => {
                 row.included = !row.included;
                 true
@@ -666,7 +702,7 @@ impl Plan {
         // `space` on an identical row means "send it anyway", which is the
         // one path that could promote a protected file from a row that does
         // nothing into a row that writes.
-        if row.protected.is_some() {
+        if row.blocked_by_protect() {
             return false;
         }
 
@@ -688,6 +724,23 @@ impl Plan {
         }
     }
 
+    /// The overrides, as the audit log wants them: `path (pattern)`.
+    ///
+    /// Both halves, because either alone leaves the record useless. The path
+    /// without the pattern does not say what rail was lifted, and the pattern
+    /// without the path does not say what it let through.
+    pub fn overrides(&self) -> Vec<String> {
+        self.rows
+            .iter()
+            .filter(|row| row.overridden)
+            .filter_map(|row| {
+                row.protected
+                    .as_ref()
+                    .map(|pattern| format!("{} ({pattern})", row.path.display()))
+            })
+            .collect()
+    }
+
     /// Whether anything was judged identical, so the window can be worth
     /// opening on a plan with nothing else in it.
     pub fn has_skipped(&self) -> bool {
@@ -701,7 +754,7 @@ impl Plan {
     /// excluding one changes nothing that was not already so.
     pub fn set_all(&mut self, included: bool) {
         for row in &mut self.rows {
-            if row.needs_review() && row.protected.is_none() {
+            if row.needs_review() && !row.blocked_by_protect() {
                 row.included = included;
             }
         }
@@ -710,7 +763,7 @@ impl Plan {
     /// Invert which reviewable rows are included.
     pub fn invert(&mut self) {
         for row in &mut self.rows {
-            if row.needs_review() && row.protected.is_none() {
+            if row.needs_review() && !row.blocked_by_protect() {
                 row.included = !row.included;
             }
         }
@@ -724,7 +777,7 @@ impl Plan {
             // and this is the fourth keystroke that had to be told so --
             // which is why the guard is on every mutator rather than on the
             // two that looked likely.
-            if row.needs_review() && row.protected.is_none() {
+            if row.needs_review() && !row.blocked_by_protect() {
                 row.included = i == index;
             }
         }
@@ -855,6 +908,7 @@ pub fn create_row(path: PathBuf, source: &Entry, method: Method, target_pane: us
         included: true,
         // Decided once the whole plan exists, by `safety::check`.
         protected: None,
+        overridden: false,
         resolution: None,
         caveat: None,
     }
@@ -884,6 +938,7 @@ pub fn compare_row(
         included: true,
         // Decided once the whole plan exists, by `safety::check`.
         protected: None,
+        overridden: false,
         resolution: None,
         caveat: None,
     }
@@ -902,6 +957,7 @@ pub fn delete_row(path: PathBuf, dest: &Entry, method: Method, target_pane: usiz
         included: true,
         // Decided once the whole plan exists, by `safety::check`.
         protected: None,
+        overridden: false,
         resolution: None,
         caveat: None,
     }
@@ -935,6 +991,7 @@ pub fn conflict_row(
         included: true,
         // Decided once the whole plan exists, by `safety::check`.
         protected: None,
+        overridden: false,
         resolution: Some(Resolution::Pending),
         caveat: None,
     }

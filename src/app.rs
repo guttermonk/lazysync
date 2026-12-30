@@ -344,6 +344,15 @@ pub enum Pending {
     /// selected now" at that point removes something the question never
     /// named.
     DeleteArchive { store: PathBuf, id: String },
+    /// Let this row through `safety.protect`, for this plan only.
+    ///
+    /// Carries the path rather than the row index, for the reason
+    /// `DeleteEntries` gives and one more: the question quotes the path, and
+    /// the thing that gets overridden has to be the thing that was named.
+    /// An index would still be correct here -- nothing reorders the rows
+    /// between the question and the answer -- which is exactly the kind of
+    /// assumption that stops being true without anybody noticing.
+    OverrideProtect { path: PathBuf },
     /// Nothing. The answer was "no" and no has no side effect.
     Nothing,
 }
@@ -486,6 +495,14 @@ pub struct App {
     /// runs. `None` leaves Enter doing nothing to files, which is the
     /// default; see [`crate::bookmarks::Bookmark::default_sync`].
     pub default_sync: Option<SyncMode>,
+
+    /// What the open bookmark adds to `[safety] protect`.
+    ///
+    /// Added to the global list rather than replacing it, and dropped when
+    /// the connection closes -- the same lifetime as the archive override
+    /// below, for the same reason: it is a fact about the connection in
+    /// front of you, and a plan built after it closes is not that plan.
+    bookmark_protect: Vec<String>,
 
     /// Where the open bookmark wants its archives, if it names a place.
     ///
@@ -690,6 +707,7 @@ impl App {
             transfer: None,
             active_profile: None,
             default_sync: None,
+            bookmark_protect: Vec::new(),
             bookmark_archive_dir: None,
             connection: None,
             edit_request: None,
@@ -1520,6 +1538,7 @@ impl App {
         }
 
         self.active_profile = bookmark.sync_profile.clone();
+        self.bookmark_protect = bookmark.protect.clone().unwrap_or_default();
         self.bookmark_archive_dir = bookmark.archive_dir.clone();
         self.default_sync = bookmark.default_sync;
         self.sync_browse = bookmark.sync_browse || self.config.sync_browse.enabled;
@@ -1575,6 +1594,7 @@ impl App {
         self.sync_browse = false;
         self.desynced = false;
         self.active_profile = None;
+        self.bookmark_protect.clear();
         self.bookmark_archive_dir = None;
         self.default_sync = None;
         // Closing is a decision, so there is nothing left to keep alive and
@@ -1613,6 +1633,7 @@ impl App {
         self.panes[1] = Pane::new(Box::new(LocalFs::new()), right, &self.config);
 
         self.active_profile = bookmark.sync_profile.clone();
+        self.bookmark_protect = bookmark.protect.clone().unwrap_or_default();
         self.bookmark_archive_dir = bookmark.archive_dir.clone();
         self.default_sync = bookmark.default_sync;
         // `config.sync_browse.enabled` applies only to a bookmark that named
@@ -2541,7 +2562,7 @@ impl App {
             return;
         }
 
-        safety::check(&mut plan, &self.config.safety);
+        safety::check(&mut plan, &self.safety());
 
         // Watch mode decided to sync before any of this existed, and decides
         // what to do with the result itself: `auto` applies without asking,
@@ -2743,7 +2764,7 @@ impl App {
             return;
         }
 
-        safety::check(&mut plan, &self.config.safety);
+        safety::check(&mut plan, &self.safety());
 
         if plan.is_empty() && plan.unreadable.is_empty() {
             // Still record the snapshot: the trees agree, and saying so is
@@ -2770,8 +2791,50 @@ impl App {
         };
     }
 
+    /// Let one named row through `safety.protect`, for this plan only.
+    ///
+    /// Answered from the question `P` asks, so by the time this runs the user
+    /// has read the path and the pattern. The flag lives on the row and the
+    /// plan is thrown away at the end of the run, so there is nothing here
+    /// that can leak into the next one -- and `safety::check` re-reads it on
+    /// every inclusion change, which is what keeps the override from being
+    /// undone by the next keystroke.
+    fn override_protect(&mut self, path: &Path) {
+        let safety = self.safety();
+        let Some(plan) = &mut self.plan else {
+            return;
+        };
+
+        let Some(row) = plan.rows.iter_mut().find(|row| row.path == path) else {
+            // The plan was replaced while the question was up. Saying so is
+            // better than silently overriding nothing.
+            self.status = format!("{} is no longer in this plan", path.display());
+            self.status_kind = StatusKind::Problem;
+            return;
+        };
+
+        let pattern = row.protected.clone().unwrap_or_default();
+        row.overridden = true;
+        // Being overridden does not include the row -- it stops protect from
+        // forcing it out. Including it is what the user asked for by pressing
+        // `P`, though, so the keystroke does the whole thing rather than
+        // leaving a row that looks released and is still excluded.
+        row.included = true;
+        safety::check(plan, &safety);
+
+        self.status = format!(
+            "{} will be written despite safety.protect ({pattern}) -- recorded in the log",
+            path.display()
+        );
+        self.status_kind = StatusKind::Answer;
+    }
+
     /// Settle the conflict under the cursor.
     fn resolve_conflict(&mut self, resolution: Resolution) {
+        // Read before the plan is borrowed mutably, not because the rails
+        // could change underneath -- they cannot -- but because `&mut plan`
+        // holds `self` for the rest of the function.
+        let safety = self.safety();
         let Some(plan) = &mut self.plan else {
             return;
         };
@@ -2795,7 +2858,7 @@ impl App {
         // Re-check safety: resolving a conflict can turn it into a write, and
         // a plan that was under the delete limit before a decision may not be
         // after it.
-        safety::check(plan, &self.config.safety);
+        safety::check(plan, &safety);
 
         let left = plan.undecided().count();
         self.status = if left > 0 {
@@ -3013,6 +3076,9 @@ impl App {
     }
 
     fn handle_confirm(&mut self, action: Action) {
+        // Read before `&mut self.plan` borrows `self` for the rest of the
+        // function; see `resolve_conflict`.
+        let safety = self.safety();
         // A yes/no question on top of this window is `Mode::Question` and is
         // dispatched there, so nothing about it is handled here.
         let Some(plan) = &mut self.plan else {
@@ -3078,18 +3144,32 @@ impl App {
                             // config to find out which line they are
                             // arguing with.
                             let row = &plan.rows[index];
+                            // And the way past it, read off the live keymap
+                            // rather than written in: `P` is a default, and a
+                            // message naming a key somebody rebound is worse
+                            // than no message.
+                            let override_key = crate::ui::hint::key_for(
+                                self.keymaps.get(Mode::Confirm),
+                                Action::OverrideProtect,
+                            );
                             refusal = row.protected.as_ref().map(|pattern| {
-                                format!(
-                                    "{} is protected by safety.protect ({pattern})",
-                                    row.path.display()
-                                )
+                                let path = row.path.display();
+                                match &override_key {
+                                    Some(key) => format!(
+                                        "{path} is protected by safety.protect ({pattern}) -- \
+                                         {key} overrides it for this plan"
+                                    ),
+                                    None => {
+                                        format!("{path} is protected by safety.protect ({pattern})")
+                                    }
+                                }
                             });
                         }
                     }
                     // Re-check: excluding deletions can bring a refused plan
                     // back under the limit, and a refusal that will not clear
                     // is a dead end.
-                    safety::check(plan, &self.config.safety);
+                    safety::check(plan, &safety);
                 } else if let Some(section) = confirm::section_at(&entries, self.plan_cursor) {
                     // On a heading, space folds -- the obvious thing to want.
                     self.toggle_fold(section);
@@ -3102,16 +3182,61 @@ impl App {
             }
             Action::AllRows => {
                 plan.set_all(true);
-                safety::check(plan, &self.config.safety);
+                safety::check(plan, &safety);
             }
             Action::InvertRows => {
                 plan.invert();
-                safety::check(plan, &self.config.safety);
+                safety::check(plan, &safety);
             }
             Action::OnlyRow => {
                 if let Some(index) = confirm::row_at(&entries, self.plan_cursor) {
                     plan.only(index);
-                    safety::check(plan, &self.config.safety);
+                    safety::check(plan, &safety);
+                }
+            }
+
+            Action::OverrideProtect => {
+                // Read before the question is composed, because asking about
+                // "the row under the cursor" and then acting on it are two
+                // different moments.
+                let row = confirm::row_at(&entries, self.plan_cursor)
+                    .and_then(|index| plan.rows.get(index))
+                    .map(|row| (row.path.clone(), row.protected.clone(), row.overridden));
+
+                match row {
+                    // Putting the rail back needs no question: it is the safe
+                    // direction, and a dialog in front of it would teach
+                    // people to answer dialogs about protect without reading
+                    // them.
+                    Some((path, Some(pattern), true)) => {
+                        if let Some(row) = plan.rows.iter_mut().find(|row| row.path == path) {
+                            row.overridden = false;
+                        }
+                        safety::check(plan, &safety);
+                        self.status = format!("{} is protected again ({pattern})", path.display());
+                        self.status_kind = StatusKind::Answer;
+                    }
+                    Some((path, Some(pattern), false)) => {
+                        // The question quotes both, because the decision is
+                        // about the pattern as much as the file: the answer
+                        // to "may I write this one file" is often yes when
+                        // the answer to "may I stop protecting credentials"
+                        // is no.
+                        self.overlay = Overlay::Question(Question::new(
+                            format!(
+                                "Override safety.protect for {}? It is held by {pattern}, and \
+                                 this applies to this plan only.",
+                                path.display()
+                            ),
+                            Pending::OverrideProtect { path },
+                            Pending::Nothing,
+                        ));
+                    }
+                    Some((path, None, _)) => {
+                        self.status = format!("{} is not protected by anything", path.display());
+                        self.status_kind = StatusKind::Problem;
+                    }
+                    None => {}
                 }
             }
 
@@ -3314,6 +3439,23 @@ impl App {
     }
 
     // ── Archives ─────────────────────────────────────────────────────────
+
+    /// The safety rails as they apply right now.
+    ///
+    /// The configured ones, plus whatever the open connection adds to
+    /// `protect`. Built here rather than threaded through `safety::check`'s
+    /// signature so that every caller -- and there are six, one per way of
+    /// changing which rows are included -- cannot get it wrong by forgetting
+    /// an argument.
+    fn safety(&self) -> crate::config::Safety {
+        if self.bookmark_protect.is_empty() {
+            return self.config.safety.clone();
+        }
+
+        let mut safety = self.config.safety.clone();
+        safety.protect.extend(self.bookmark_protect.iter().cloned());
+        safety
+    }
 
     /// The store a new archive goes into.
     fn archive_store(&self) -> ArchiveStore {
@@ -4325,7 +4467,8 @@ impl App {
             &plan.dest_root.display().to_string(),
             self.transfer_confirmed,
             &report,
-        );
+        )
+        .overriding(plan.overrides());
 
         if let Err(e) = audit::append(&entry) {
             tracing::warn!("the audit log could not be written: {e}");
@@ -4563,6 +4706,8 @@ impl App {
             Pending::LeaveConnection => self.close_connection(),
 
             Pending::DeleteEntries { pane, names } => self.delete_entries(pane, &names),
+
+            Pending::OverrideProtect { path } => self.override_protect(&path),
 
             Pending::Nothing => {
                 self.connecting = None;

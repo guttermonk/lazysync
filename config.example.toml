@@ -359,6 +359,23 @@ confirm_outside_root = true
 # guarding this" otherwise look the same. A pattern that will not parse stops
 # lazysync at startup, and a plan left with nothing but protected rows is
 # refused rather than reported as "nothing to do".
+#
+# One row can be let through for one plan with `P` in the confirmation window,
+# which asks first and names both the file and the pattern. The row is then
+# marked `P` rather than `!`, the header counts it, and the run's audit entry
+# leads with the path and the pattern it was written despite. Pressing `P`
+# again puts the rail back without asking. There is no setting for this and no
+# way to turn the whole list off for a run: the point of the key is that the
+# alternative is editing this file, which is the habit a protect list cannot
+# survive.
+#
+# A single connection can add to this list with `protect` in bookmarks.toml
+# (the "Protect" row in the connection form, space separated). That list is
+# *added* to this one for as long as that connection is open and never
+# replaces it, so a per-connection rail cannot lower the floor set here. Use
+# it for what is true of one pairing rather than of your whole machine: a
+# document root's .htaccess belongs to the connection that deploys a document
+# root, and nothing in this file should have to know which bookmark that is.
 protect = []
 
 # Suffix for the losing side of a bisync conflict resolved with "keep both"

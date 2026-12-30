@@ -122,6 +122,11 @@ pub fn check(plan: &mut Plan, config: &SafetyConfig) {
 /// overwrites. A mirror removing the destination's `.htaccess` is exactly as
 /// bad as overwriting it.
 ///
+/// A row a human overrode in the window keeps its mark and its pattern but is
+/// not forced out -- see [`Row::overridden`]. Everything else here is
+/// unchanged by that, including the counts, which report the overrides
+/// separately rather than subtracting them out of sight.
+///
 /// `Err` refuses the whole plan, for the two cases where carrying on would be
 /// worse than stopping: patterns that do not parse (the list protects
 /// nothing, and looks like it is working), and a plan with nothing left but
@@ -130,8 +135,16 @@ pub fn check(plan: &mut Plan, config: &SafetyConfig) {
 fn protect(plan: &mut Plan, config: &SafetyConfig) -> Result<(), String> {
     plan.protect_patterns = config.protect.len();
     plan.protected = 0;
+    plan.overridden = 0;
 
     if config.protect.is_empty() {
+        // An override with no list left to override is not a state the window
+        // can produce, but a config reloaded between plans could reach it --
+        // and a row still flagged would be one nothing is accounting for.
+        for row in &mut plan.rows {
+            row.protected = None;
+            row.overridden = false;
+        }
         return Ok(());
     }
 
@@ -139,22 +152,46 @@ fn protect(plan: &mut Plan, config: &SafetyConfig) -> Result<(), String> {
         .map_err(|e| format!("REFUSED: safety.protect could not be read: {e}"))?;
 
     let mut protected = 0;
+    let mut overridden = 0;
     for row in &mut plan.rows {
         let is_dir = matches!(row.action, Action::CreateDir);
-        if let Some(pattern) = filters.matching(&row.path, is_dir) {
-            row.protected = Some(pattern.to_owned());
+        let Some(pattern) = filters.matching(&row.path, is_dir) else {
+            // The list can change between runs of this function -- a
+            // connection opening adds to it, closing takes it away again --
+            // so a row that no longer matches has to lose the mark and the
+            // override together. Keeping the override would leave a row that
+            // is included for a reason nothing can still see.
+            row.protected = None;
+            row.overridden = false;
+            continue;
+        };
+
+        row.protected = Some(pattern.to_owned());
+        protected += 1;
+        // The one thing an override changes: the rail stops *forcing* the row
+        // out. Whether it is in is then the ordinary question `space` asks,
+        // and the mark stays on it either way.
+        if row.overridden {
+            overridden += 1;
+        } else {
             row.included = false;
-            protected += 1;
         }
     }
     plan.protected = protected;
+    plan.overridden = overridden;
 
     // Everything it would have done is something it may not do. Saying
     // "nothing to do" here would be true of the rows and a lie about the
     // reason -- and the reason is the whole point of having asked.
-    if protected > 0 && !plan.rows.iter().any(|row| row.included && row.writes()) {
+    //
+    // Counted net of the overrides, both in the condition and in the number:
+    // a plan whose only protected row was overridden has not been stopped by
+    // anything, and reporting rows as held when a human released them is the
+    // same confusion in the other direction.
+    let held = protected - overridden;
+    if held > 0 && !plan.rows.iter().any(|row| row.included && row.writes()) {
         return Err(format!(
-            "REFUSED: every row in this plan is protected by safety.protect ({protected} of \
+            "REFUSED: every row in this plan is protected by safety.protect ({held} of \
              them). Nothing was left to do."
         ));
     }
@@ -883,5 +920,74 @@ mod protection {
         };
         check(&mut guarded_plan, &guarded(&["*.env"]));
         assert_eq!(guarded_plan.protected, 5);
+    }
+
+    /// An overridden row keeps its mark and stops being forced out -- and
+    /// that has to hold across a re-check, because `check` runs again after
+    /// every inclusion change and would otherwise undo the override one
+    /// keystroke later.
+    #[test]
+    fn an_overridden_row_keeps_its_mark_and_its_place_in_the_plan() {
+        let mut plan = plan_of(vec![overwrite(".htaccess"), overwrite("index.php")]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+        assert!(!plan.rows[0].included);
+
+        plan.rows[0].overridden = true;
+        plan.rows[0].included = true;
+        check(&mut plan, &guarded(&[".htaccess"]));
+
+        assert!(plan.rows[0].included, "the re-check must not undo it");
+        assert_eq!(
+            plan.rows[0].protected.as_deref(),
+            Some(".htaccess"),
+            "still a protected path, written anyway -- the mark stays"
+        );
+        assert_eq!(plan.protected, 1, "the pattern still matched");
+        assert_eq!(
+            plan.overridden, 1,
+            "and the window has to be able to say so"
+        );
+        assert!(plan.refusal.is_none());
+    }
+
+    /// The refusal is counted net of the overrides. A plan whose only
+    /// protected row was released by name has not been stopped by anything,
+    /// and "every row is protected" would be a refusal citing a rail the user
+    /// has already been asked about.
+    #[test]
+    fn an_override_lifts_the_entirely_protected_refusal() {
+        let mut plan = plan_of(vec![overwrite(".htaccess")]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+        assert!(plan.refusal.is_some(), "with nothing overridden it stands");
+
+        plan.rows[0].overridden = true;
+        plan.rows[0].included = true;
+        check(&mut plan, &guarded(&[".htaccess"]));
+        assert_eq!(plan.refusal, None, "{:?}", plan.refusal);
+    }
+
+    /// And an override cannot outlive the pattern it was made against. The
+    /// list changes between runs of `check` -- a connection opening adds to
+    /// it, closing takes it away -- and a row left flagged would be included
+    /// for a reason nothing can still see.
+    #[test]
+    fn an_override_goes_away_with_the_pattern_that_held_the_row() {
+        let mut plan = plan_of(vec![overwrite(".htaccess"), overwrite("index.php")]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+        plan.rows[0].overridden = true;
+        plan.rows[0].included = true;
+
+        // The connection that contributed `.htaccess` has closed.
+        check(&mut plan, &guarded(&["*.env"]));
+        assert_eq!(plan.rows[0].protected, None);
+        assert!(!plan.rows[0].overridden);
+        assert_eq!(plan.overridden, 0);
+
+        // And the same with no list at all, which is the other way the
+        // patterns can vanish.
+        plan.rows[0].overridden = true;
+        check(&mut plan, &config(0.9, 0));
+        assert!(!plan.rows[0].overridden);
+        assert_eq!(plan.overridden, 0);
     }
 }

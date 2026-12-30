@@ -889,7 +889,7 @@ choose it is not a rail.
 
 Three things fell out of building it. **Every mutator had to be told**, not
 the two that looked likely: `toggle`, `set_all`, `invert`, `force` *and*
-`only` -- and the fourth was found by a test rather than by reading, which is
+`only` -- and the fifth was found by a test rather than by reading, which is
 the argument for the test enumerating keystrokes instead of asserting the
 flag. **Protected rows are excluded before the delete thresholds count**, so
 a protect list can bring a refused mirror back under its limit rather than
@@ -901,7 +901,35 @@ prevent wearing a different hat. A pattern that will not parse stops startup;
 a plan left with nothing but protected rows is refused rather than called
 "nothing to do".
 
-## 11. Open questions
+**Then two halves it was missing, both argued for by the first user of it.**
+The list was global, and the thing it was most wanted for is not: a document
+root's `.htaccess` belongs to the connection that deploys a document root,
+and `config.toml` should not have to know which bookmark that is. So a
+`Bookmark` carries `protect` too, *added* to the configured list while that
+connection is open and dropped when it closes -- never substituted, so a
+per-connection rail cannot lower the floor, and never outliving the
+connection, so it cannot quietly exclude rows from a plan it has nothing to
+do with. The form grew a row for it, because editing a connection to change
+its port must not silently drop a list it merely displayed -- and the row
+hands back the list it was given when nothing typed into it changed, which is
+the only way a pattern containing a space survives a space-separated field.
+
+And there is now **one way past a protected row**: `P` in the confirmation
+window, on one row, for one plan. It asks first, naming the file *and* the
+pattern, because "may I write this one file" and "may I stop protecting
+credentials" get different answers. The row keeps its mark -- `P` rather than
+`!` -- the header counts it, and the run's audit entry leads with the path and
+the pattern. This was the piece initially argued *against*, on the grounds
+that a rail a keystroke can lift is a suggestion. The counter-argument won:
+with no exception, the way past the list is editing the config, and the habit
+that forms is "disable protect when it is inconvenient", which is one edit
+away from forgetting to put it back. An override is one row, one plan, and a
+line in the log. **It survives every later re-check** -- `safety::check` runs
+after each inclusion change, so the flag lives on the row and is re-read
+rather than recomputed -- and it dies with the pattern that held it, because
+a row released for a reason nothing can still see is worse than one that was
+never released.
+
 ## 11. Open questions
 
 

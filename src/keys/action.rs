@@ -150,6 +150,9 @@ pub enum Action {
     InvertRows,
     AllRows,
     OnlyRow,
+    /// Lift `safety.protect` from the row under the cursor, for this plan
+    /// only, after a question naming the file and the pattern.
+    OverrideProtect,
     Checksum,
     DiffRow,
     FoldSection,
@@ -323,6 +326,7 @@ impl Action {
             Self::InvertRows => "Invert which rows are included",
             Self::AllRows => "Include every row",
             Self::OnlyRow => "Include only this row",
+            Self::OverrideProtect => "Override safety.protect on this row, for this plan",
             Self::Checksum => "Re-compare by checksum",
             Self::DiffRow => "Show a diff for this row",
             Self::FoldSection => "Fold this section",
@@ -429,6 +433,7 @@ impl Action {
             Self::InvertRows => "invert",
             Self::AllRows => "all",
             Self::OnlyRow => "only this",
+            Self::OverrideProtect => "override protect",
             Self::Checksum => "checksum",
             Self::DiffRow => "diff",
             Self::FoldSection => "fold",
@@ -514,6 +519,7 @@ impl Action {
             | Self::InvertRows
             | Self::AllRows
             | Self::OnlyRow
+            | Self::OverrideProtect
             | Self::Checksum
             | Self::DiffRow
             | Self::FoldSection

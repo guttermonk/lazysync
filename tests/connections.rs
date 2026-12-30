@@ -866,6 +866,7 @@ auth = "key"
 host = "box.example.com"
 local_path = "/home/tester/proj"
 name = "www-prod"
+protect = ["www/.htaccess"]
 protocol = "sftp"
 remote_path = "/srv/www"
 sync_profile = "deploy"
@@ -889,6 +890,11 @@ username = "deploy"
         "the local path is the field this project exists partly to keep"
     );
     assert_eq!(bookmark.sync_profile.as_deref(), Some("deploy"));
+    assert_eq!(
+        bookmark.protect.as_deref(),
+        Some(["www/.htaccess".to_owned()].as_slice()),
+        "a declarative connection may carry its own rails"
+    );
 
     // And nothing resembling a secret, which the module must never write into
     // the world-readable Nix store.

@@ -443,10 +443,20 @@ fn draw_header(
             Span::styled(
                 match (plan.protect_patterns, plan.protected) {
                     (0, _) => String::new(),
+                    // An override is the one thing in this header somebody
+                    // *chose*, so it is said in the same breath as the rail
+                    // it was chosen against rather than left to the gutter.
+                    (p, n) if plan.overridden > 0 => format!(
+                        " protected: {p} pattern{}, {n} matched, {} overridden  ",
+                        if p == 1 { "" } else { "s" },
+                        plan.overridden
+                    ),
                     (1, n) => format!(" protected: 1 pattern, {n} matched  "),
                     (p, n) => format!(" protected: {p} patterns, {n} matched  "),
                 },
-                Style::default().fg(if plan.protected > 0 {
+                Style::default().fg(if plan.overridden > 0 {
+                    palette.danger
+                } else if plan.protected > 0 {
                     palette.warn
                 } else {
                     palette.dim
@@ -582,7 +592,15 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
     // `!` rather than another dash: a protected row is excluded *and* cannot
     // be included, and those two have to look different or the keystroke
     // that refuses looks broken.
-    let marker = if row.protected.is_some() {
+    //
+    // `P` for an overridden one, which is the opposite case and the most
+    // consequential row the window can show: a file the config says never to
+    // write, about to be written. It names the key that did it, and it is a
+    // letter rather than another symbol so that it survives a terminal where
+    // the two warning colours look alike.
+    let marker = if row.overridden {
+        "P"
+    } else if row.protected.is_some() {
         "!"
     } else if row.included {
         ""
@@ -612,7 +630,9 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
         // that legible in a theme where the two greys are close.
         Cell::from(Line::from(Span::styled(
             marker,
-            Style::default().fg(if row.protected.is_some() {
+            Style::default().fg(if row.overridden {
+                palette.danger
+            } else if row.protected.is_some() {
                 palette.warn
             } else {
                 palette.dim
@@ -1569,5 +1589,41 @@ mod protected_rows {
 
         let drawn = render(&plan, 0, 110, 16).join("\n");
         assert!(!drawn.contains("protected:"), "{drawn}");
+    }
+
+    /// An overridden row is the most consequential thing this window can
+    /// show: a file the config says never to write, about to be written. It
+    /// gets its own marker rather than looking like any other included row,
+    /// and the header says how many there are.
+    #[test]
+    fn an_overridden_row_is_marked_apart_and_counted_in_the_header() {
+        let mut plan = guarded_plan();
+        let index = plan
+            .rows
+            .iter()
+            .position(|row| row.path == std::path::Path::new(".htaccess"))
+            .expect("the protected row");
+        plan.rows[index].overridden = true;
+        plan.rows[index].included = true;
+
+        let safety = crate::config::Safety {
+            protect: vec![".htaccess".to_string()],
+            ..Default::default()
+        };
+        safety::check(&mut plan, &safety);
+
+        let drawn = render(&plan, 0, 110, 16).join("\n");
+        let line = drawn
+            .lines()
+            .find(|line| line.contains(".htaccess"))
+            .expect("the row is drawn");
+        assert!(
+            line.contains("\u{2502}P"),
+            "an overridden row must not wear the same mark as a held one: {line:?}"
+        );
+        assert!(
+            drawn.contains("protected: 1 pattern, 1 matched, 1 overridden"),
+            "{drawn}"
+        );
     }
 }

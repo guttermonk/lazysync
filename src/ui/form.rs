@@ -39,6 +39,7 @@ pub enum FieldId {
     LocalPath,
     SyncProfile,
     ArchiveDir,
+    Protect,
     DefaultSync,
     SyncBrowse,
     RememberPassword,
@@ -118,6 +119,15 @@ pub struct ConnectionForm {
     pub editing: Option<String>,
     /// Validation message from the last failed save.
     pub error: Option<String>,
+    /// `protect` exactly as the bookmark held it when the form opened.
+    ///
+    /// The row shows the patterns separated by spaces, which is the one
+    /// shape a single-line field can hold -- so a pattern containing a space
+    /// could not survive being split back apart. Kept here so that an
+    /// untouched row saves the list verbatim instead, and only an edit is
+    /// read back through the separator. Editing a connection can then not
+    /// quietly rewrite a list it merely displayed.
+    protect_source: Vec<String>,
 }
 
 impl ConnectionForm {
@@ -340,6 +350,15 @@ impl ConnectionForm {
                 hint: "Where archives of this connection's trees go. The list shows every store.",
             },
             Field {
+                id: FieldId::Protect,
+                label: "Protect",
+                value: Value::Text(TextInput::new(
+                    bookmark.protect.clone().unwrap_or_default().join(" "),
+                )),
+                placeholder: "only the [safety] protect list",
+                hint: "Patterns this connection also refuses to write or delete, space separated.",
+            },
+            Field {
                 id: FieldId::DefaultSync,
                 label: "Enter syncs",
                 value: Value::Choice {
@@ -370,6 +389,7 @@ impl ConnectionForm {
             cursor: 0,
             editing: None,
             error: None,
+            protect_source: bookmark.protect.clone().unwrap_or_default(),
         }
     }
 
@@ -650,6 +670,22 @@ impl ConnectionForm {
         Ok(bookmark)
     }
 
+    /// What the protect row saves.
+    ///
+    /// `None` and `Some(vec![])` both mean "adds nothing", so the empty row
+    /// saves `None` and the key stays out of the file. See
+    /// [`Self::protect_source`] for why an untouched row is handed back
+    /// rather than re-split.
+    fn protect(&self) -> Option<Vec<String>> {
+        let text = self.text(FieldId::Protect);
+        if text == self.protect_source.join(" ") {
+            return Some(self.protect_source.clone()).filter(|list| !list.is_empty());
+        }
+
+        let patterns: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+        Some(patterns).filter(|list| !list.is_empty())
+    }
+
     /// Fill in the fields that mean the same thing for every protocol.
     ///
     /// Shared by both arms of [`Self::to_bookmark`] rather than duplicated,
@@ -659,6 +695,7 @@ impl ConnectionForm {
         bookmark.local_path = non_empty(self.text(FieldId::LocalPath)).map(PathBuf::from);
         bookmark.sync_profile = non_empty(self.text(FieldId::SyncProfile));
         bookmark.archive_dir = non_empty(self.text(FieldId::ArchiveDir)).map(PathBuf::from);
+        bookmark.protect = self.protect();
         // `from_name` returns `None` for "off", which is the same `None` an
         // unset connection has -- so the two states cannot drift apart.
         bookmark.default_sync = SyncMode::from_name(self.text(FieldId::DefaultSync));
@@ -1076,6 +1113,43 @@ mod tests {
 
         set(&mut form, FieldId::ArchiveDir, "   ");
         assert_eq!(form.to_bookmark().unwrap().archive_dir, None);
+    }
+
+    /// The protect row is the one place a connection's rails can be lost by
+    /// accident: open the form to change a port, save, and a list you never
+    /// looked at is gone. So it round-trips, and an empty row means "adds
+    /// nothing" rather than "a pattern that is the empty string".
+    #[test]
+    fn protect_patterns_survive_a_save_and_an_empty_row_adds_nothing() {
+        let mut form = ConnectionForm::new(false);
+        set(&mut form, FieldId::Name, "www");
+        set(&mut form, FieldId::Host, "box");
+        set(&mut form, FieldId::Protect, "www/.htaccess robots.txt");
+
+        let bookmark = form.to_bookmark().unwrap();
+        assert_eq!(
+            bookmark.protect,
+            Some(vec!["www/.htaccess".to_owned(), "robots.txt".to_owned()])
+        );
+
+        set(&mut form, FieldId::Protect, "   ");
+        assert_eq!(form.to_bookmark().unwrap().protect, None);
+    }
+
+    /// Editing any other field must not rewrite this one -- which is the
+    /// whole reason the form keeps the list it was given. A pattern with a
+    /// space in it cannot be typed into a space-separated row, but it can
+    /// exist in the file, and opening the form to change the port is not
+    /// consent to drop it.
+    #[test]
+    fn a_pattern_with_a_space_survives_an_edit_to_another_field() {
+        let mut saved = Bookmark::from_target("www", &Target::new(Protocol::Sftp, "box"));
+        saved.protect = Some(vec!["My Documents/*.kdbx".to_owned()]);
+
+        let mut form = ConnectionForm::edit(&saved, false);
+        set(&mut form, FieldId::Port, "2222");
+
+        assert_eq!(form.to_bookmark().unwrap().protect, saved.protect);
     }
 
     #[test]

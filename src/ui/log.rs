@@ -129,6 +129,18 @@ fn draw_detail(frame: &mut Frame<'_>, entry: Option<&Entry>, palette: &Palette, 
         )));
     }
 
+    // Above the items, and every one of them: this is the part of the record
+    // that cannot be reconstructed from anything else. The files are in the
+    // list below; which rail was stepped over, and on what, is only here.
+    for overridden in &entry.overridden {
+        lines.push(Line::from(Span::styled(
+            format!(" overrode safety.protect: {overridden}"),
+            Style::default()
+                .fg(palette.danger)
+                .add_modifier(Modifier::BOLD),
+        )));
+    }
+
     // Failures first. This screen is opened to find out why something is
     // missing, so the answer must not be below a fold of successes.
     let mut items: Vec<_> = entry.items.iter().collect();

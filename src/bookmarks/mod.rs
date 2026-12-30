@@ -60,6 +60,28 @@ pub struct Bookmark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_profile: Option<String>,
 
+    /// Paths this connection must never write or remove, added to
+    /// `[safety] protect` while it is open.
+    ///
+    /// **Additive, never a replacement.** The global list is a floor -- the
+    /// things that are never safe anywhere -- and this is what is unsafe
+    /// *here*. A connection that could narrow the floor would be a way to
+    /// turn protection off by opening the right bookmark.
+    ///
+    /// It exists because the hazard is per hop rather than per file. A
+    /// document root's `.htaccess` must never travel from a sandbox to the
+    /// site it publishes to, and is ordinary deployable config on the hop
+    /// from a sandbox to its own server -- same filename, same tree, two
+    /// connections, opposite answers. A global list cannot say that, and
+    /// saying it in the global list means refusing deploys somebody makes
+    /// several times a day.
+    ///
+    /// `default` and `skip_serializing_if` for the reason every optional
+    /// field here has them: `deny_unknown_fields` would turn an older
+    /// `bookmarks.toml` into a parse error, which loses the whole list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protect: Option<Vec<String>>,
+
     /// Where archives of this connection's trees are kept, overriding
     /// `[archive] dir`.
     ///
@@ -168,6 +190,7 @@ impl Bookmark {
             remote_path: None,
             local_path: None,
             sync_profile: None,
+            protect: None,
             archive_dir: None,
             default_sync: None,
             sync_browse: false,
@@ -189,6 +212,7 @@ impl Bookmark {
             remote_path: None,
             local_path: None,
             sync_profile: None,
+            protect: None,
             archive_dir: None,
             default_sync: None,
             sync_browse: false,
@@ -703,6 +727,46 @@ mod tests {
                 .unwrap()
                 .contains("archive_dir"),
             "an unset override must leave no trace"
+        );
+    }
+
+    /// Same two pins for the protect list, plus the one that is particular to
+    /// it: an empty list and no list have to render identically. `protect =
+    /// []` read back as `Some(vec![])` would be a connection that looks like
+    /// it guards something and guards nothing.
+    #[test]
+    fn a_connections_protect_list_round_trips_and_is_optional() {
+        let mut bookmark = sftp("www", "box");
+        bookmark.protect = Some(vec!["www/.htaccess".to_owned(), "robots.txt".to_owned()]);
+
+        let mut store = BookmarkStore::default();
+        store.upsert(bookmark);
+
+        let rendered = toml::to_string_pretty(&store).unwrap();
+        assert!(rendered.contains("robots.txt"), "{rendered}");
+        assert_eq!(
+            toml::from_str::<BookmarkStore>(&rendered).unwrap(),
+            store,
+            "what lazysync writes has to be what lazysync reads"
+        );
+
+        // A file from before the field existed.
+        let older: BookmarkStore = toml::from_str(
+            r#"
+            [[bookmark]]
+            name = "www"
+            protocol = "sftp"
+            host = "box"
+            "#,
+        )
+        .expect("an older file must still load");
+        assert_eq!(older.get("www").unwrap().protect, None);
+
+        let mut plain = BookmarkStore::default();
+        plain.upsert(sftp("plain", "box"));
+        assert!(
+            !toml::to_string_pretty(&plain).unwrap().contains("protect"),
+            "an unset list must leave no trace"
         );
     }
 

@@ -109,6 +109,7 @@ in
             remote_path = "/srv/www";
             local_path = "/home/greg/proj";
             sync_profile = "deploy";
+            protect = [ "www/.htaccess" ];
           }
         ]
       '';

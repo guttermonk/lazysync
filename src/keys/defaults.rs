@@ -206,6 +206,12 @@ fn confirm() -> Keymap {
         (Action::InvertRows, c('i')),
         (Action::AllRows, c('a')),
         (Action::OnlyRow, c('o')),
+        // A capital, like the conflict keys and for the same reason: this one
+        // lifts a rail somebody configured on purpose, and it must not be
+        // reachable while reaching for a motion key. It asks before it does
+        // anything; pressed again on the same row it puts the rail back,
+        // which needs no question.
+        (Action::OverrideProtect, c('P')),
         // Inspection before deciding.
         (Action::Checksum, c('c')),
         (Action::DiffRow, c('D')),

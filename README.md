@@ -435,6 +435,39 @@ does nothing is the failure it exists to prevent. A pattern that will not
 parse is refused at startup for the same reason, and a plan with nothing left
 but protected rows is refused rather than reported as "nothing to do".
 
+One row can be let through, for one plan, with **`P`** in the confirmation
+window. It asks first — naming the file *and* the pattern, because "may I
+write this one file" and "may I stop protecting credentials" get different
+answers — and the row then carries a `P` in the gutter instead of a `!`, the
+header reads `protected: 4 patterns, 1 matched, 1 overridden`, and the run's
+audit entry leads with `overrode safety.protect: www/.htaccess (*.htaccess)`.
+Pressing `P` again puts the rail back, with no question, because that
+direction is the safe one.
+
+It exists because the alternative is worse. A list with no exception means
+the way past it is editing `config.toml`, and the habit that forms is
+"disable protect when it is inconvenient" — which is one edit away from
+forgetting to put it back. An override is one row, one plan, and a line in the
+log.
+
+A connection can add patterns of its own, in the form's **Protect** row or as
+`protect` in `bookmarks.toml`:
+
+```toml
+[[bookmark]]
+name = "www-prod"
+# ...
+protect = ["www/.htaccess", "www/robots.txt"]
+```
+
+They are **added** to `safety.protect` while that connection is open, never
+substituted for it, so a per-connection list cannot lower the floor — and
+they go away when the connection closes, so they can never quietly exclude
+rows from a plan they have nothing to do with. Use them for what is true of
+one pairing rather than of the whole machine: a document root's `.htaccess`
+belongs to the connection that deploys a document root, and `config.toml`
+should not have to know which bookmark that is.
+
 ### Filters and profiles
 
 A `[profiles.<name>]` bundles a direction with exclude rules, and a bookmark's

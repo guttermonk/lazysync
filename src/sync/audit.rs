@@ -76,6 +76,19 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
 
+    /// Rows a human let through `safety.protect`, as `path (pattern)`.
+    ///
+    /// The whole reason the override is allowed to exist. A rail you can step
+    /// over without leaving a mark is not a rail with an exception, it is a
+    /// rail that is off -- so the step is recorded next to what ran, names
+    /// both the file and the pattern, and is the first thing the log viewer
+    /// says about that run.
+    ///
+    /// `default` so that every entry written before this existed still
+    /// parses: the log is append-only and read back for months.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overridden: Vec<String>,
+
     /// Whether a human saw the plan first.
     ///
     /// The distinction the log exists for: a reviewed sync and one applied by
@@ -136,6 +149,7 @@ impl Entry {
             skipped: report.skipped().count(),
             bytes: report.bytes,
             refused: None,
+            overridden: Vec::new(),
             confirmed,
             items,
         }
@@ -165,6 +179,7 @@ impl Entry {
             skipped: 0,
             bytes: 0,
             refused: Some(why.to_owned()),
+            overridden: Vec::new(),
             confirmed: false,
             items: Vec::new(),
         }
@@ -211,6 +226,7 @@ impl Entry {
             skipped: outcome.symlinks_skipped,
             bytes: outcome.bytes.saturating_sub(outcome.linked_bytes),
             refused: None,
+            overridden: Vec::new(),
             confirmed: true,
             items: outcome
                 .failures
@@ -244,6 +260,7 @@ impl Entry {
             skipped: 0,
             bytes: meta.unshared_bytes(),
             refused: None,
+            overridden: Vec::new(),
             confirmed: true,
             items: vec![Item {
                 path: meta.id.clone(),
@@ -257,6 +274,18 @@ impl Entry {
                 }),
             }],
         }
+    }
+
+    /// Record the protect overrides this run was applied with.
+    ///
+    /// A setter rather than another parameter on [`Self::from_report`],
+    /// which already takes seven: every caller has the plan in hand at that
+    /// point, and `.overriding(plan.overrides())` says what it does where a
+    /// bare eighth argument would not.
+    #[must_use]
+    pub fn overriding(mut self, overridden: Vec<String>) -> Self {
+        self.overridden = overridden;
+        self
     }
 
     /// One line for the log viewer.
@@ -275,6 +304,12 @@ impl Entry {
             self.mode,
             self.engine
         )];
+        // Ahead of the counts: a run that stepped over a protect pattern is
+        // the run somebody will be looking for, and a line that says so only
+        // after "412 applied" is a line that gets skimmed past.
+        if !self.overridden.is_empty() {
+            parts.push(format!("{} OVERRIDDEN", self.overridden.len()));
+        }
         parts.push(format!("{} applied", self.applied));
         if self.bytes > 0 {
             parts.push(crate::ui::format_size(self.bytes));
@@ -476,6 +511,42 @@ mod tests {
         assert!(entry.items.is_empty());
         assert!(entry.refused.is_some());
         assert!(entry.summary().contains("REFUSED"), "{}", entry.summary());
+    }
+
+    /// A protect override is the one thing in a run somebody chose rather
+    /// than configured, so it is recorded with the pattern -- which is the
+    /// part that cannot be reconstructed from the file list -- and said
+    /// ahead of the counts, because it is what somebody reading the log for
+    /// that run came for.
+    #[test]
+    fn an_override_is_recorded_with_its_pattern_and_leads_the_summary() {
+        let entry = entry().overriding(vec!["www/.htaccess (*.htaccess)".to_owned()]);
+
+        assert_eq!(entry.overridden.len(), 1);
+        let summary = entry.summary();
+        assert!(summary.contains("1 OVERRIDDEN"), "{summary}");
+        assert!(
+            summary.find("OVERRIDDEN") < summary.find("applied"),
+            "it must not sit behind the counts: {summary}"
+        );
+
+        let back: Entry = serde_json::from_str(&serde_json::to_string(&entry).unwrap()).unwrap();
+        assert_eq!(back, entry);
+    }
+
+    /// And an entry written before overrides existed still parses. The log is
+    /// append-only and read back for months, so a field added to it has to be
+    /// optional for ever.
+    #[test]
+    fn a_record_from_before_the_field_existed_still_loads() {
+        let line = r#"{"at":"2025-10-01T09:00:00Z","mode":"push","engine":"native",
+            "source":"a","destination":"b","applied":1,"failed":0,"skipped":0,
+            "bytes":5,"confirmed":true,"items":[]}"#;
+        let line: String = line.split_whitespace().collect::<Vec<_>>().join("");
+
+        let entry: Entry = serde_json::from_str(&line).expect("an older record must still load");
+        assert!(entry.overridden.is_empty());
+        assert!(!entry.summary().contains("OVERRIDDEN"));
     }
 
     /// An unattended run is a different event from a reviewed one, and the
