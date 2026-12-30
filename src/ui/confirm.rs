@@ -434,6 +434,24 @@ fn draw_header(
                     .fg(palette.accent)
                     .add_modifier(Modifier::BOLD),
             ),
+            // **Both numbers, always, once any pattern is configured.**
+            // "Nothing was protected" and "nothing is protecting this" are
+            // different facts and would otherwise look identical -- a clean
+            // run and a config that never loaded produce the same silence,
+            // which is the failure mode a protect list exists to avoid
+            // wearing a different hat.
+            Span::styled(
+                match (plan.protect_patterns, plan.protected) {
+                    (0, _) => String::new(),
+                    (1, n) => format!(" protected: 1 pattern, {n} matched  "),
+                    (p, n) => format!(" protected: {p} patterns, {n} matched  "),
+                },
+                Style::default().fg(if plan.protected > 0 {
+                    palette.warn
+                } else {
+                    palette.dim
+                }),
+            ),
             // Said out loud, because agreeing to "delete" when it means
             // "moved aside" and when it means "gone" are different decisions.
             //
@@ -561,7 +579,16 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
         row.action.glyph()
     };
 
-    let marker = if row.included { "" } else { "\u{2500}" };
+    // `!` rather than another dash: a protected row is excluded *and* cannot
+    // be included, and those two have to look different or the keystroke
+    // that refuses looks broken.
+    let marker = if row.protected.is_some() {
+        "!"
+    } else if row.included {
+        ""
+    } else {
+        "\u{2500}"
+    };
 
     // The fixed columns, ratatui's one-column gap between each of the five,
     // and the indent and glyph that now sit in front of the path:
@@ -585,7 +612,11 @@ fn plan_row<'a>(row: &Row, palette: &Palette, width: u16) -> TableRow<'a> {
         // that legible in a theme where the two greys are close.
         Cell::from(Line::from(Span::styled(
             marker,
-            Style::default().fg(palette.dim),
+            Style::default().fg(if row.protected.is_some() {
+                palette.warn
+            } else {
+                palette.dim
+            }),
         ))),
         // Glyph and path together, indented under the heading: the direction
         // belongs to the file, so it reads with the name rather than from the
@@ -951,7 +982,7 @@ mod tests {
         vfs::{Entry as VfsEntry, EntryKind},
     };
 
-    fn entry(size: u64, epoch: Option<i64>) -> VfsEntry {
+    pub(super) fn entry(size: u64, epoch: Option<i64>) -> VfsEntry {
         use chrono::TimeZone;
         VfsEntry {
             name: "f".into(),
@@ -1106,7 +1137,7 @@ mod tests {
     /// including the dangerous, excluded and caveat paths.
     /// The whole window, as text, so the layout can be asserted rather than
     /// described.
-    fn render(plan: &Plan, cursor: usize, width: u16, height: u16) -> Vec<String> {
+    pub(super) fn render(plan: &Plan, cursor: usize, width: u16, height: u16) -> Vec<String> {
         render_as(plan, SyncMode::Push, cursor, width, height)
     }
 
@@ -1459,5 +1490,84 @@ mod tests {
             dest.contains("150 B"),
             "the window must show what is being replaced: {dest:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod protected_rows {
+    use super::tests::{entry, render};
+    use crate::sync::{
+        compare::{Method, Reason},
+        plan::{self, Plan},
+        safety,
+    };
+
+    pub(super) fn guarded_plan() -> Plan {
+        let mut plan = Plan {
+            rows: vec![
+                plan::compare_row(
+                    ".htaccess".into(),
+                    &entry(200, Some(2000)),
+                    &entry(150, Some(1000)),
+                    Reason::SizeDiffers,
+                    Method::SizeMtime,
+                    1,
+                ),
+                plan::compare_row(
+                    "index.php".into(),
+                    &entry(200, Some(2000)),
+                    &entry(150, Some(1000)),
+                    Reason::SizeDiffers,
+                    Method::SizeMtime,
+                    1,
+                ),
+            ],
+            ..Plan::default()
+        };
+        plan.sort();
+
+        let safety = crate::config::Safety {
+            protect: vec![".htaccess".to_string()],
+            ..Default::default()
+        };
+        safety::check(&mut plan, &safety);
+        plan
+    }
+
+    /// A protected row is on screen, marked, and distinguishable from one
+    /// somebody excluded by hand -- the two mean different things, and only
+    /// one of them can be undone with a keystroke.
+    #[test]
+    fn a_protected_row_is_marked_in_the_gutter() {
+        let drawn = render(&guarded_plan(), 0, 110, 16).join("\n");
+
+        let line = drawn
+            .lines()
+            .find(|line| line.contains(".htaccess"))
+            .expect("the row is drawn rather than hidden");
+        assert!(
+            line.contains("\u{2502}!"),
+            "a protected row needs its own marker in the gutter: {line:?}"
+        );
+    }
+
+    /// Both numbers, in the header, next to the comparison rule -- the other
+    /// fact about how this plan was arrived at.
+    #[test]
+    fn the_header_says_how_many_patterns_and_how_many_matched() {
+        let drawn = render(&guarded_plan(), 0, 110, 16).join("\n");
+        assert!(drawn.contains("protected: 1 pattern, 1 matched"), "{drawn}");
+    }
+
+    /// And says nothing when nothing is configured, rather than a reassuring
+    /// zero that would make an unguarded plan look guarded.
+    #[test]
+    fn an_unguarded_plan_says_nothing_about_protection() {
+        let mut plan = guarded_plan();
+        plan.protect_patterns = 0;
+        plan.protected = 0;
+
+        let drawn = render(&plan, 0, 110, 16).join("\n");
+        assert!(!drawn.contains("protected:"), "{drawn}");
     }
 }

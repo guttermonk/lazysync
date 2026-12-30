@@ -400,6 +400,41 @@ rather than vanishing, and `safety.max_delete_fraction` /
 `safety.max_delete_files` abort a sync that would delete more than you
 plausibly meant — which is what a sync root with a typo in it looks like.
 
+### Files that must never be written
+
+`safety.protect` is a list of gitignore-syntax patterns that no plan may
+write to or delete:
+
+```toml
+[safety]
+protect = [".htaccess", "robots.txt", "**/bootstrap*.php", "*.env"]
+```
+
+For the files two trees differ in **on purpose** — a document root's
+`.htaccess`, credentials, a bootstrap that points at the right database.
+Matched against the path relative to the sync roots, so one pattern protects
+the file in whichever tree a plan would write to, in either direction.
+**Deletions count**: a mirror removing the destination's `.htaccess` is
+exactly as bad as overwriting it, and looks less like an accident afterwards.
+
+A protected row is **shown, marked `!`, and excluded** — and stays excluded.
+`space`, `a`, `i` and `o` all decline to include one and say which pattern
+holds it. That is the difference from a profile's `exclude`, which is the
+other way to keep a file out of a sync:
+
+| | `profiles.<name>.exclude` | `safety.protect` |
+| --- | --- | --- |
+| The file in the plan | never walked, invisible | shown, marked, refused |
+| When it applies | only with that profile selected | every plan, every screen, including cron |
+| What it is for | what the other side should not receive | what must never be overwritten |
+
+The header says `protected: 4 patterns, 1 matched` whenever any are
+configured — both numbers, because "nothing matched" and "nothing is
+guarding this" otherwise look identical, and a protect list that silently
+does nothing is the failure it exists to prevent. A pattern that will not
+parse is refused at startup for the same reason, and a plan with nothing left
+but protected rows is refused rather than reported as "nothing to do".
+
 ### Filters and profiles
 
 A `[profiles.<name>]` bundles a direction with exclude rules, and a bookmark's

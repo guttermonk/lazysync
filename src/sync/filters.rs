@@ -141,6 +141,22 @@ impl Filters {
         excluded
     }
 
+    /// The pattern that excluded `relative`, if one did.
+    ///
+    /// The *last* matching rule wins, as in `excludes` -- a later `!` rule
+    /// re-includes, and then nothing matched. Used where the answer has to be
+    /// explained rather than acted on: a refusal that says "protected" and
+    /// not by what sends somebody reading their whole config.
+    pub fn matching(&self, relative: &Path, is_dir: bool) -> Option<&str> {
+        let mut found = None;
+        for rule in &self.rules {
+            if rule.matches(relative, is_dir) {
+                found = (!rule.negated).then_some(rule.pattern.as_str());
+            }
+        }
+        found
+    }
+
     /// Whether a directory can be skipped without descending into it.
     ///
     /// Only when nothing could re-include something inside it. A negation

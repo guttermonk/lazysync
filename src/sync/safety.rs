@@ -12,7 +12,10 @@
 
 use crate::{
     config::Safety as SafetyConfig,
-    sync::plan::{Action, Plan, Row},
+    sync::{
+        filters::Filters,
+        plan::{Action, Plan, Row},
+    },
 };
 
 /// Why a plan was refused.
@@ -87,6 +90,15 @@ const FRACTION_FLOOR: usize = 10;
 /// rows can bring a plan back under the limit -- and a refusal that does not
 /// clear when you fix it is a dead end.
 pub fn check(plan: &mut Plan, config: &SafetyConfig) {
+    // Before the delete limits, deliberately. A protected row is excluded,
+    // and an excluded delete is not a deletion this plan would make -- so the
+    // thresholds should be measured against what is left, not against what
+    // was already refused.
+    if let Err(refusal) = protect(plan, config) {
+        plan.refusal = Some(refusal);
+        return;
+    }
+
     plan.refusal = if plan.bidirectional {
         // Each side gets its own verdict. Pooling them would let a large tree
         // mask a small one: deleting five of ten files locally alongside five
@@ -100,6 +112,54 @@ pub fn check(plan: &mut Plan, config: &SafetyConfig) {
     } else {
         refuse(plan, config, None).map(|r| r.to_string())
     };
+}
+
+/// Mark every row `safety.protect` covers, and keep it excluded.
+///
+/// Matched on the row's path, which is relative to both roots and names the
+/// side that *changes* -- so one pattern protects a file in whichever tree a
+/// plan would write to, in either direction, and for deletions as well as
+/// overwrites. A mirror removing the destination's `.htaccess` is exactly as
+/// bad as overwriting it.
+///
+/// `Err` refuses the whole plan, for the two cases where carrying on would be
+/// worse than stopping: patterns that do not parse (the list protects
+/// nothing, and looks like it is working), and a plan with nothing left but
+/// protected rows (otherwise reported as "nothing to do", which is true of
+/// the rows and false of the reason).
+fn protect(plan: &mut Plan, config: &SafetyConfig) -> Result<(), String> {
+    plan.protect_patterns = config.protect.len();
+    plan.protected = 0;
+
+    if config.protect.is_empty() {
+        return Ok(());
+    }
+
+    let filters = Filters::parse(&config.protect)
+        .map_err(|e| format!("REFUSED: safety.protect could not be read: {e}"))?;
+
+    let mut protected = 0;
+    for row in &mut plan.rows {
+        let is_dir = matches!(row.action, Action::CreateDir);
+        if let Some(pattern) = filters.matching(&row.path, is_dir) {
+            row.protected = Some(pattern.to_owned());
+            row.included = false;
+            protected += 1;
+        }
+    }
+    plan.protected = protected;
+
+    // Everything it would have done is something it may not do. Saying
+    // "nothing to do" here would be true of the rows and a lie about the
+    // reason -- and the reason is the whole point of having asked.
+    if protected > 0 && !plan.rows.iter().any(|row| row.included && row.writes()) {
+        return Err(format!(
+            "REFUSED: every row in this plan is protected by safety.protect ({protected} of \
+             them). Nothing was left to do."
+        ));
+    }
+
+    Ok(())
 }
 
 /// Decide whether to refuse, optionally restricted to one side.
@@ -254,7 +314,7 @@ mod tests {
         vfs::{Entry, EntryKind},
     };
 
-    fn entry(size: u64) -> Entry {
+    pub(super) fn entry(size: u64) -> Entry {
         Entry {
             name: "f".into(),
             kind: EntryKind::File,
@@ -294,19 +354,20 @@ mod tests {
             .collect()
     }
 
-    fn plan_of(rows: Vec<Row>) -> Plan {
+    pub(super) fn plan_of(rows: Vec<Row>) -> Plan {
         Plan {
             rows,
             ..Plan::default()
         }
     }
 
-    fn config(fraction: f64, files: usize) -> SafetyConfig {
+    pub(super) fn config(fraction: f64, files: usize) -> SafetyConfig {
         SafetyConfig {
             backup_dir: ".lazysync-backup".into(),
             max_delete_fraction: fraction,
             max_delete_files: files,
             confirm_outside_root: true,
+            protect: Vec::new(),
             conflict_suffix: ".lazysync-conflict".into(),
         }
     }
@@ -643,5 +704,184 @@ mod tests {
             &DeletePolicy::Remove,
             Path::new(".lazysync-backup/x")
         ));
+    }
+}
+
+#[cfg(test)]
+mod protection {
+    use std::path::PathBuf;
+
+    use super::{
+        check,
+        tests::{config, entry, plan_of},
+    };
+    use crate::sync::{
+        compare::Method,
+        plan::{self, Plan, Row},
+    };
+
+    fn guarded(patterns: &[&str]) -> crate::config::Safety {
+        let mut safety = config(0.9, 0);
+        safety.protect = patterns.iter().map(|p| (*p).to_string()).collect();
+        safety
+    }
+
+    fn overwrite(path: &str) -> Row {
+        plan::compare_row(
+            PathBuf::from(path),
+            &entry(2),
+            &entry(1),
+            crate::sync::compare::Reason::SizeDiffers,
+            Method::SizeMtime,
+            1,
+        )
+    }
+
+    fn deletion(path: &str) -> Row {
+        plan::delete_row(PathBuf::from(path), &entry(1), Method::SizeMtime, 1)
+    }
+
+    /// The case this exists for: a file the two trees differ in on purpose.
+    #[test]
+    fn a_protected_row_is_shown_excluded_and_named() {
+        let mut plan = plan_of(vec![overwrite(".htaccess"), overwrite("index.php")]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+
+        let protected = &plan.rows[0];
+        assert_eq!(
+            protected.protected.as_deref(),
+            Some(".htaccess"),
+            "the row has to name the pattern holding it"
+        );
+        assert!(!protected.included, "and must not be applied");
+        assert_eq!(
+            plan.rows.len(),
+            2,
+            "nothing disappears -- a shown refusal is the point"
+        );
+        assert!(plan.rows[1].included, "the rest of the plan is unaffected");
+        assert!(plan.refusal.is_none());
+    }
+
+    /// A dotfile at any depth, which is what `.htaccess` actually means:
+    /// every document root has its own.
+    #[test]
+    fn an_unanchored_pattern_protects_the_name_at_any_depth() {
+        let mut plan = plan_of(vec![
+            overwrite(".htaccess"),
+            overwrite("www/.htaccess"),
+            overwrite("www/css/style.css"),
+        ]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+
+        assert_eq!(plan.protected, 2);
+        assert!(plan.rows[2].included);
+    }
+
+    /// **Deletions count.** A mirror removing the destination's copy is as
+    /// bad as overwriting it, and looks less like an accident afterwards.
+    #[test]
+    fn a_protected_file_is_not_deleted_either() {
+        let mut plan = plan_of(vec![deletion("robots.txt"), deletion("stale.html")]);
+        check(&mut plan, &guarded(&["robots.txt"]));
+
+        assert!(plan.rows[0].protected.is_some());
+        assert!(!plan.rows[0].included);
+        assert!(plan.rows[1].included, "the other deletion still stands");
+    }
+
+    /// Both numbers, always: "nothing matched" and "nothing is guarding this"
+    /// are different facts that otherwise look identical.
+    #[test]
+    fn the_counts_distinguish_a_clean_run_from_an_empty_floor() {
+        let mut plan = plan_of(vec![overwrite("index.php")]);
+        check(&mut plan, &guarded(&[".htaccess", "*.env"]));
+        assert_eq!((plan.protect_patterns, plan.protected), (2, 0));
+
+        let mut plan = plan_of(vec![overwrite("index.php")]);
+        check(&mut plan, &config(0.9, 0));
+        assert_eq!((plan.protect_patterns, plan.protected), (0, 0));
+    }
+
+    /// Every way of including a row has to respect it, or the rail is a
+    /// suggestion. `space`, "include everything", invert, and the
+    /// send-it-anyway path on an identical row.
+    #[test]
+    fn no_keystroke_can_include_a_protected_row() {
+        let mut plan = plan_of(vec![overwrite(".htaccess")]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+
+        assert!(!plan.toggle(0), "space must report that it did nothing");
+        assert!(!plan.rows[0].included);
+
+        plan.set_all(true);
+        assert!(!plan.rows[0].included, "`a` includes everything else");
+
+        plan.invert();
+        assert!(!plan.rows[0].included, "and inverting cannot rescue it");
+
+        plan.only(0);
+        assert!(!plan.rows[0].included, "nor can `o`");
+
+        // The identical-row path, which promotes a Skip into an Overwrite.
+        let mut plan = plan_of(vec![plan::compare_row(
+            PathBuf::from(".htaccess"),
+            &entry(1),
+            &entry(1),
+            crate::sync::compare::Reason::SameSizeAndTime,
+            Method::SizeMtime,
+            1,
+        )]);
+        check(&mut plan, &guarded(&[".htaccess"]));
+        assert!(!plan.force(0), "`space` on a skipped row must not send it");
+    }
+
+    /// A plan with nothing left is not "nothing to do": that is true of the
+    /// rows and false of the reason, and the reason is why you asked.
+    #[test]
+    fn a_plan_that_is_entirely_protected_is_refused_by_name() {
+        let mut plan = plan_of(vec![overwrite(".htaccess"), overwrite("secrets.env")]);
+        check(&mut plan, &guarded(&[".htaccess", "*.env"]));
+
+        let refusal = plan.refusal.expect("it has to say something");
+        assert!(refusal.contains("protected"), "{refusal}");
+        assert!(refusal.contains("safety.protect"), "{refusal}");
+    }
+
+    /// Fail closed. A pattern that will not parse protects nothing, and
+    /// nothing is exactly what a working one looks like from outside.
+    #[test]
+    fn an_unparsable_pattern_refuses_the_plan() {
+        let mut plan = plan_of(vec![overwrite("index.php")]);
+        check(&mut plan, &guarded(&["[a-z].php"]));
+
+        let refusal = plan.refusal.expect("a protect list that cannot be read");
+        assert!(refusal.contains("safety.protect"), "{refusal}");
+        assert!(
+            plan.rows[0].included,
+            "the plan is refused as a whole rather than half-applied"
+        );
+    }
+
+    /// Protected deletions are excluded before the thresholds count them, so
+    /// a protect list can bring a refused mirror back under its limit rather
+    /// than being measured against what it already stopped.
+    #[test]
+    fn protected_deletions_do_not_count_toward_the_delete_limit() {
+        let rows: Vec<Row> = (0..5).map(|i| deletion(&format!("gone{i}.env"))).collect();
+
+        let mut unguarded = plan_of(rows.clone());
+        check(&mut unguarded, &config(0.9, 2));
+        assert!(
+            unguarded.refusal.is_some(),
+            "five deletions, a limit of two"
+        );
+
+        let mut guarded_plan = Plan {
+            rows,
+            ..Plan::default()
+        };
+        check(&mut guarded_plan, &guarded(&["*.env"]));
+        assert_eq!(guarded_plan.protected, 5);
     }
 }

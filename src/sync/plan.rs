@@ -206,6 +206,22 @@ pub struct Row {
     /// Whether this row will be applied. Toggled in the window.
     pub included: bool,
 
+    /// Set when `safety.protect` matched this row's path.
+    ///
+    /// Excluded, and *kept* excluded: every way of including a row checks
+    /// this first. A rail that a keystroke can undo is a suggestion, and the
+    /// files people protect -- credentials, a document root's `.htaccess`,
+    /// anything the two trees differ in on purpose -- are exactly the ones
+    /// somebody would re-include at the end of a long day.
+    ///
+    /// The row is still shown. An excluded row says what was nearly done,
+    /// which is the difference between this and an exclude rule.
+    ///
+    /// Carries the pattern that matched, not just the fact of it: "protected"
+    /// without "by what" sends somebody reading their whole config to find
+    /// out which line they are arguing with.
+    pub protected: Option<String>,
+
     /// How a conflict is to be settled. `None` for every other action.
     ///
     /// `Some(Resolution::Pending)` is the state a fresh conflict is in, and
@@ -456,6 +472,17 @@ pub struct Plan {
     /// stay on [`Row::caveat`], where they belong.
     pub caveats: Vec<&'static str>,
 
+    /// How many patterns `safety.protect` was carrying, and how many rows
+    /// they matched.
+    ///
+    /// Both numbers, because either alone is ambiguous. No matches with no
+    /// patterns is an unguarded plan; no matches with four patterns is a
+    /// guarded plan that had nothing to stop -- and a clean run looks
+    /// identical to a config that never loaded unless the window can tell
+    /// them apart.
+    pub protect_patterns: usize,
+    pub protected: usize,
+
     /// How many same-size pairs could not be read to hash.
     ///
     /// Counted rather than listed: what the reader needs is whether the
@@ -592,9 +619,17 @@ impl Plan {
     }
 
     /// Toggle one row's inclusion, by index into [`Plan::rows`].
-    pub fn toggle(&mut self, index: usize) {
-        if let Some(row) = self.rows.get_mut(index) {
-            row.included = !row.included;
+    ///
+    /// Returns whether anything changed, so the caller can say why not: a
+    /// keystroke that silently does nothing reads as a broken key.
+    pub fn toggle(&mut self, index: usize) -> bool {
+        match self.rows.get_mut(index) {
+            Some(row) if row.protected.is_some() => false,
+            Some(row) => {
+                row.included = !row.included;
+                true
+            }
+            None => false,
         }
     }
 
@@ -628,6 +663,13 @@ impl Plan {
             return false;
         };
 
+        // `space` on an identical row means "send it anyway", which is the
+        // one path that could promote a protected file from a row that does
+        // nothing into a row that writes.
+        if row.protected.is_some() {
+            return false;
+        }
+
         match row.action {
             Action::Skip => {
                 row.action = Action::Overwrite;
@@ -653,9 +695,13 @@ impl Plan {
     }
 
     /// Include or exclude every reviewable row.
+    ///
+    /// Protected rows are left alone in both directions: "include everything"
+    /// does not mean "including the thing I said never to write", and
+    /// excluding one changes nothing that was not already so.
     pub fn set_all(&mut self, included: bool) {
         for row in &mut self.rows {
-            if row.needs_review() {
+            if row.needs_review() && row.protected.is_none() {
                 row.included = included;
             }
         }
@@ -664,7 +710,7 @@ impl Plan {
     /// Invert which reviewable rows are included.
     pub fn invert(&mut self) {
         for row in &mut self.rows {
-            if row.needs_review() {
+            if row.needs_review() && row.protected.is_none() {
                 row.included = !row.included;
             }
         }
@@ -673,7 +719,12 @@ impl Plan {
     /// Include only the row at `index`.
     pub fn only(&mut self, index: usize) {
         for (i, row) in self.rows.iter_mut().enumerate() {
-            if row.needs_review() {
+            // The protected row stays excluded even when it is the one being
+            // singled out. "Only this one" is still a request to write it,
+            // and this is the fourth keystroke that had to be told so --
+            // which is why the guard is on every mutator rather than on the
+            // two that looked likely.
+            if row.needs_review() && row.protected.is_none() {
                 row.included = i == index;
             }
         }
@@ -802,6 +853,8 @@ pub fn create_row(path: PathBuf, source: &Entry, method: Method, target_pane: us
         source: Some(Side::from_entry(source)),
         dest: None,
         included: true,
+        // Decided once the whole plan exists, by `safety::check`.
+        protected: None,
         resolution: None,
         caveat: None,
     }
@@ -829,6 +882,8 @@ pub fn compare_row(
         source: Some(Side::from_entry(source)),
         dest: Some(Side::from_entry(dest)),
         included: true,
+        // Decided once the whole plan exists, by `safety::check`.
+        protected: None,
         resolution: None,
         caveat: None,
     }
@@ -845,6 +900,8 @@ pub fn delete_row(path: PathBuf, dest: &Entry, method: Method, target_pane: usiz
         source: None,
         dest: Some(Side::from_entry(dest)),
         included: true,
+        // Decided once the whole plan exists, by `safety::check`.
+        protected: None,
         resolution: None,
         caveat: None,
     }
@@ -876,6 +933,8 @@ pub fn conflict_row(
         source: local.map(Side::from_entry),
         dest: remote.map(Side::from_entry),
         included: true,
+        // Decided once the whole plan exists, by `safety::check`.
+        protected: None,
         resolution: Some(Resolution::Pending),
         caveat: None,
     }

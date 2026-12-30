@@ -335,6 +335,32 @@ max_delete_files = 0
 # transferred at all, so nothing can currently escape the root this way.
 confirm_outside_root = true
 
+# Paths no plan may write to or delete, in gitignore syntax.
+#
+#   protect = [".htaccess", "robots.txt", "**/bootstrap*.php", "*.env"]
+#
+# For the files two trees differ in *on purpose*: a document root's .htaccess,
+# credentials, a bootstrap that names the right database. Matched against the
+# path relative to the sync roots -- the side being changed -- so one pattern
+# covers the file in whichever tree a plan would write to, in either
+# direction, and for deletions as well as overwrites. A mirror removing the
+# destination's .htaccess is exactly as bad as overwriting it.
+#
+# This is not `profiles.<name>.exclude`, and the difference is the point. An
+# exclude hides the file: it never reaches the walk, so the plan cannot tell
+# you what it nearly did. A protected row is shown, marked `!`, and refused --
+# `space`, `a`, `i` and `o` all decline to include it and name the pattern
+# holding it. And an exclude only applies when that profile is selected, while
+# this is read on every plan from every screen, including `lazysync sync` from
+# cron. A rail that holds only when you remember to choose it is not a rail.
+#
+# The confirmation window reports "protected: N patterns, M matched" whenever
+# any are set -- both numbers, because "nothing matched" and "nothing is
+# guarding this" otherwise look the same. A pattern that will not parse stops
+# lazysync at startup, and a plan left with nothing but protected rows is
+# refused rather than reported as "nothing to do".
+protect = []
+
 # Suffix for the losing side of a bisync conflict resolved with "keep both"
 # (`B` in the confirmation window). The winner lands at the original name on
 # *both* sides and the copy it displaced is renamed to `<name><suffix>` next to

@@ -870,6 +870,38 @@ because a header reading `size+mtime` under a config saying `checksum` is a
 question rather than an answer. The per-row `c` key is where reading a remote
 file to hash it belongs, and remains the next piece of work.
 
+**A protect list, for the files two trees differ in on purpose.** Asked for
+after a deploy script grew an exclusion list of its own: a document root's
+`.htaccess`, credentials, a bootstrap naming the right database -- files that
+exist on both sides and must never travel between them. `safety.protect` is
+gitignore-syntax patterns matched against a row's path, which is relative to
+both roots and names the side that *changes*, so one pattern covers either
+direction and covers deletions too. A mirror removing the destination's
+`.htaccess` is exactly as bad as overwriting it.
+
+**It is not `exclude`, and the difference is the whole feature.** An excluded
+file never reaches the walk, so the plan cannot tell you what it nearly did,
+and the rule only applies when that profile is selected. A protected row is
+shown, marked and refused, on every plan from every screen -- including
+`lazysync sync` from cron, because `safety::check` is the one place every
+entry point passes through. A rail that holds only when you remember to
+choose it is not a rail.
+
+Three things fell out of building it. **Every mutator had to be told**, not
+the two that looked likely: `toggle`, `set_all`, `invert`, `force` *and*
+`only` -- and the fourth was found by a test rather than by reading, which is
+the argument for the test enumerating keystrokes instead of asserting the
+flag. **Protected rows are excluded before the delete thresholds count**, so
+a protect list can bring a refused mirror back under its limit rather than
+being measured against deletions it already stopped. And the counts are
+reported in **both halves** -- `protected: 4 patterns, 1 matched` -- because
+"nothing matched" and "nothing is guarding this" are different facts that
+produce identical silence, which is the failure a protect list exists to
+prevent wearing a different hat. A pattern that will not parse stops startup;
+a plan left with nothing but protected rows is refused rather than called
+"nothing to do".
+
+## 11. Open questions
 ## 11. Open questions
 
 

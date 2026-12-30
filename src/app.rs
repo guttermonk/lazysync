@@ -3036,6 +3036,9 @@ impl App {
             Action::MoveBottom => self.plan_cursor = last,
 
             Action::ToggleRow => {
+                // Set while `plan` is borrowed, said once it is not.
+                let mut refusal = None;
+
                 if let Some(index) = confirm::row_at(&entries, self.plan_cursor) {
                     // On a row the comparison called identical there is
                     // nothing to include or exclude -- it does nothing either
@@ -3068,7 +3071,20 @@ impl App {
                         };
                         self.status_kind = StatusKind::Answer;
                     } else {
-                        plan.toggle(index);
+                        if !plan.toggle(index) {
+                            // The one row `space` will not move. Named with
+                            // the pattern that holds it, because "protected"
+                            // on its own sends somebody reading their whole
+                            // config to find out which line they are
+                            // arguing with.
+                            let row = &plan.rows[index];
+                            refusal = row.protected.as_ref().map(|pattern| {
+                                format!(
+                                    "{} is protected by safety.protect ({pattern})",
+                                    row.path.display()
+                                )
+                            });
+                        }
                     }
                     // Re-check: excluding deletions can bring a refused plan
                     // back under the limit, and a refusal that will not clear
@@ -3077,6 +3093,11 @@ impl App {
                 } else if let Some(section) = confirm::section_at(&entries, self.plan_cursor) {
                     // On a heading, space folds -- the obvious thing to want.
                     self.toggle_fold(section);
+                }
+
+                if let Some(why) = refusal {
+                    self.status = why;
+                    self.status_kind = StatusKind::Problem;
                 }
             }
             Action::AllRows => {

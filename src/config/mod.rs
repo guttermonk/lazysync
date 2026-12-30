@@ -137,6 +137,14 @@ impl Config {
     /// broken feature -- the same reasoning that makes an unknown field an
     /// error rather than a warning.
     fn validate(&self) -> Result<()> {
+        // Fail closed. A pattern that does not parse would otherwise protect
+        // nothing, and a protect list that silently does nothing is exactly
+        // the shape of a safety rail that is not there -- indistinguishable,
+        // from the outside, from a clean run.
+        if let Err(e) = crate::sync::filters::Filters::parse(&self.safety.protect) {
+            anyhow::bail!("[safety] protect: {e}");
+        }
+
         if self
             .keys
             .get(&Scope::All)
@@ -582,7 +590,32 @@ pub struct Safety {
     /// Abort above this many deletions. 0 disables.
     pub max_delete_files: usize,
     pub confirm_outside_root: bool,
+    /// Paths that must never be written or removed, in gitignore syntax.
+    ///
+    /// Matched against a row's path *relative to the sync roots*, which is
+    /// the side being changed -- so `.htaccess` protects it in whichever
+    /// tree a plan would write to, in either direction.
+    ///
+    /// **Not `profiles.<name>.exclude`, which already hides files.** Two
+    /// differences, and both are the point. An exclude is invisible: the file
+    /// never reaches the walk, so a plan cannot tell you what it nearly did.
+    /// A protected row is *shown*, marked, and refused -- which is the
+    /// difference between a list you maintain and a thing that teaches you
+    /// what it stopped. And an exclude only applies when a profile is
+    /// selected, while this is read on every plan from every screen,
+    /// including `lazysync sync` from cron. A rail that holds only when you
+    /// remember to choose it is not a rail.
+    ///
+    /// Deletions count. A mirror removing production's `.htaccess` is
+    /// exactly as bad as overwriting it, and reads less like an accident.
+    ///
+    /// An unparsable pattern is refused at startup rather than skipped: a
+    /// protect list that silently does nothing is the failure this exists to
+    /// prevent, wearing the costume of a clean run.
+    pub protect: Vec<String>,
+
     /// Suffix for the losing side of a conflict resolved with "keep both".
+
     ///
     /// The displaced file is renamed to `<name><suffix>` next to itself rather
     /// than deleted, so nothing is lost -- and the winner then propagates to
@@ -600,6 +633,7 @@ impl Default for Safety {
             max_delete_fraction: 0.25,
             max_delete_files: 0,
             confirm_outside_root: true,
+            protect: Vec::new(),
             conflict_suffix: ".lazysync-conflict".into(),
         }
     }
