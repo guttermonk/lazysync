@@ -464,6 +464,12 @@ impl Connection {
     }
 
     /// The stall timeout, or `None` to wait for ever.
+    ///
+    /// Named for the per-socket case, which is most of what it does, but it
+    /// also sets the deadline on opening an FTP session -- scaled, see
+    /// `vfs::ftp::OPEN_TIMEOUT_FACTOR`. `None` there means the same thing it
+    /// means here, and is the behaviour that made a silent server hang the
+    /// application.
     pub const fn timeout(&self) -> Option<Duration> {
         if self.timeout_secs == 0 {
             None

@@ -55,10 +55,22 @@
 //! FTPS server that will not negotiate TLS on the data channel. See
 //! [`passive_socket`] for where the timeout is fitted, and
 //! `config::Connection::timeout_secs` for the knob.
+//!
+//! **Opening the session is the one socket operation this crate cannot fit a
+//! timeout to**, which is why it gets a deadline instead -- see
+//! [`connect_within`]. `remotefs_ftp::FtpFs::connect` calls
+//! `FtpStream::connect(host:port)` with no deadline of any kind, and reading
+//! the server's `220` greeting happens inside it, before any handle to the
+//! socket exists to call `setsockopt` on. A server that completes the TCP
+//! handshake and then never greets therefore blocked for ever. That is not a
+//! hypothetical: server266.com did it for minutes at a time, accepting the
+//! connection and sending nothing, while port 443 on the same host answered
+//! instantly.
 
 use std::{
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
+    sync::mpsc,
     time::Duration,
 };
 
@@ -147,7 +159,11 @@ pub fn open(
     // directory can only be read off the concrete `FtpFs`. `RemoteFs` has no
     // `pwd`, and `stream()` -- the only route to one -- needs a live client,
     // which the adapter has already boxed behind `dyn`.
-    connect(&mut client, target)?;
+    //
+    // Given a deadline rather than called directly, because the greeting read
+    // inside it cannot be given a timeout -- see the module docs and
+    // [`connect_within`].
+    let mut client = connect_within(client, target, timeout)?;
 
     // The control socket exists only once the session is open, so its timeout
     // cannot be part of the builder above. Under TLS this still reaches the
@@ -626,6 +642,85 @@ fn set_control_timeout(client: &mut FtpFs, timeout: Duration) {
 
     if let Err(e) = applied {
         tracing::debug!("the control socket would not take a {timeout:?} timeout: {e}");
+    }
+}
+
+/// How much longer than `timeout` the whole open may take.
+///
+/// The deadline below covers more than one round trip -- the TCP handshake,
+/// the greeting, `AUTH TLS` and its handshake, `USER`, `PASS` -- where
+/// `timeout` is written as the budget for *one* socket going quiet. Reusing
+/// it unscaled would fail logins that are merely slow, which is the mistake
+/// the control channel's own factor exists to avoid. The same number, for the
+/// same reason.
+const OPEN_TIMEOUT_FACTOR: u32 = CONTROL_TIMEOUT_FACTOR;
+
+/// Open the session, or give up.
+///
+/// **Why a thread and not a socket option.** Every other socket in this module
+/// is built here, so a timeout can be set on it before a byte moves.  The
+/// control socket is not: `FtpFs::connect` calls `FtpStream::connect` itself,
+/// reads the greeting, and only then is there a stream to call `setsockopt`
+/// on. By that point the read that hangs has already happened. Nothing in
+/// `remotefs-ftp` 1.0 takes a timeout or accepts a pre-built stream, and
+/// neither does 1.2 -- checked rather than assumed. suppaftp *does* offer
+/// `connect_with_stream`, but reaching it means not using `FtpFs` at all,
+/// which is a different and much larger change.
+///
+/// So the blocking call moves to a thread and the deadline lives out here. A
+/// timeout returns an error naming the host and the limit; the session is
+/// lost rather than cancelled, because a blocked `read` cannot be interrupted
+/// from outside.
+///
+/// **The abandoned thread tidies up after itself.** If the server answers
+/// late, the send fails -- this end of the channel is long gone -- and the
+/// client is dropped on the spot, which closes the connection. So a server
+/// that is slow rather than dead costs one thread until it replies and leaks
+/// nothing afterwards. Not free, and worth it: the alternative is the
+/// application hanging until it is killed, which is what this replaces.
+///
+/// `None` keeps the old behaviour of waiting for ever, which is what
+/// `timeout_secs = 0` asks for.
+fn connect_within(
+    mut client: FtpFs,
+    target: &Target,
+    timeout: Option<Duration>,
+) -> Result<FtpFs, VfsError> {
+    let Some(timeout) = timeout.map(|t| t * OPEN_TIMEOUT_FACTOR) else {
+        connect(&mut client, target)?;
+        return Ok(client);
+    };
+
+    let (tx, rx) = mpsc::channel();
+    let attempt = target.clone();
+    std::thread::spawn(move || {
+        let outcome = connect(&mut client, &attempt);
+        // `Err` here means the deadline passed and nobody is listening. The
+        // client goes out of scope with the sent value, closing the socket.
+        let _ = tx.send(outcome.map(|()| client));
+    });
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        // Both arms are the same failure from this side: no session arrived.
+        // `Disconnected` means the thread died -- a panic in the client --
+        // and saying "timed out" about it would be a lie, but there is
+        // nothing more specific to report than that it did not connect.
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(VfsError::Io {
+            context: format!("connecting to {}", target.host_port()),
+            source: std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!(
+                    "the server accepted the connection and then said nothing for {}s \
+                     (connection.timeout_secs x {OPEN_TIMEOUT_FACTOR})",
+                    timeout.as_secs()
+                ),
+            ),
+        }),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(VfsError::Protocol {
+            context: format!("connecting to {}", target.host_port()),
+            message: "the connection attempt ended without a result".into(),
+        }),
     }
 }
 

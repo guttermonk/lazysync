@@ -1192,6 +1192,77 @@ fn deaf_data_server() -> u16 {
     port
 }
 
+/// A server that completes the TCP handshake and then never greets.
+///
+/// The failure as it actually happened, reduced: server266.com accepted
+/// connections on port 21 and sent nothing -- not a `220`, not a `421`, not a
+/// FIN -- for minutes at a stretch, while port 443 on the same host answered
+/// instantly. Measured with a bare socket, so it was the server and not
+/// lazysync; what was lazysync's was waiting for ever.
+///
+/// The listener is held so the connection stays established rather than being
+/// refused, which is the whole difficulty: a refusal is an answer.
+fn silent_server() -> u16 {
+    use std::{net::TcpListener, thread};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a mock server");
+    let port = listener.local_addr().unwrap().port();
+
+    thread::spawn(move || {
+        let Ok((control, _)) = listener.accept() else {
+            return;
+        };
+        // Parked, not dropped. Dropping it would close the connection, which
+        // is an honest end and not what is being reproduced.
+        thread::sleep(Duration::from_secs(60));
+        drop(control);
+    });
+
+    port
+}
+
+/// Opening a connection to a server that never greets has to **end**.
+///
+/// Like the listing test below, the elapsed time is the assertion. Without
+/// the deadline in `connect_within` this does not fail, it hangs -- and it
+/// hung on the main thread, so the whole application went with it: no
+/// repaint, no key accepted, nothing to press. The greeting is read inside
+/// `FtpFs::connect`, before any handle exists to set a socket timeout on,
+/// which is why this one needs a deadline rather than a `setsockopt`.
+#[test]
+fn opening_a_server_that_never_greets_gives_up_instead_of_hanging() {
+    let stall = Duration::from_millis(300);
+
+    let mut target = Target::new(Protocol::Ftp, "127.0.0.1");
+    target.port = Some(silent_server());
+    target.username = Some("anyone".into());
+
+    let started = std::time::Instant::now();
+    let opened = ftp::open(&target, Some(&Secret::new("anything")), Some(stall));
+    let elapsed = started.elapsed();
+
+    let error = opened
+        .err()
+        .expect("a server that never greets must not produce a session");
+    let message = error.to_string();
+    assert!(
+        message.contains("127.0.0.1"),
+        "the error has to name the host that hung: {message}"
+    );
+
+    // The lower bound keeps the test honest, as in the listing test: an error
+    // faster than the deadline did not come from the stall.
+    assert!(
+        elapsed >= stall,
+        "open failed in {elapsed:?}, before the server could stall; this test is \
+         no longer exercising the hang"
+    );
+    assert!(
+        elapsed < stall * 20,
+        "open took {elapsed:?}; a bounded wait is the whole point"
+    );
+}
+
 /// The regression test for the freeze: a listing against a server that has
 /// stopped talking has to **end**.
 ///

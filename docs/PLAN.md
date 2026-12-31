@@ -930,6 +930,34 @@ rather than recomputed -- and it dies with the pattern that held it, because
 a row released for a reason nothing can still see is worse than one that was
 never released.
 
+**The last unbounded socket operation in the FTP path.** Every socket in
+`vfs::ftp` is built there so a stall timeout can be fitted before a byte
+moves -- every socket except the control connection, which
+`remotefs_ftp::FtpFs::connect` opens itself. The server's `220` greeting is
+read inside that call, before any handle exists to call `setsockopt` on, so a
+server that completed the TCP handshake and then said nothing hung the open
+for ever. It hung on the *main thread*, so the whole application went with
+it: no repaint, no key accepted, nothing to press.
+
+Reported as a bookmark stuck on "opening..." and confirmed from outside
+lazysync before a line was changed -- a bare `/dev/tcp` socket to the same
+host got zero bytes in 75 seconds on port 21 while port 443 answered
+instantly. The server, not the client; the client's share was waiting for
+ever.
+
+Neither `remotefs-ftp` 1.0 nor 1.2 takes a timeout or accepts a pre-built
+stream, checked rather than assumed. suppaftp offers `connect_with_stream`,
+but reaching it means not using `FtpFs` at all. So the blocking call moved to
+a thread and the deadline lives outside it, at four times `timeout_secs` --
+one open covers the handshake, the greeting, `AUTH TLS` and the login, which
+is the same argument the control channel's own factor rests on. An abandoned
+thread closes its client when the late reply arrives, so a slow server costs
+one thread until it answers and leaks nothing after.
+
+The test is the elapsed time, not the error: without the deadline it does not
+fail, it hangs -- sixty seconds against a mock that accepts and parks, one
+second with it.
+
 ## 11. Open questions
 
 

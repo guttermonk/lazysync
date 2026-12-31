@@ -91,6 +91,14 @@ auto_reconnect = true
 # port while leaving the control port alone does this, and so does an FTPS
 # server whose data channel will not negotiate TLS.
 #
+# It also bounds *opening* an FTP session, at four times this value -- the
+# same multiple the control channel gets, because one open covers the
+# handshake, the greeting, AUTH TLS and the login rather than a single quiet
+# socket. A server that completes the TCP handshake and then never sends its
+# 220 greeting used to hang lazysync outright: the greeting is read before
+# there is any socket handle to set a timeout on, so that one wait is given a
+# deadline instead.
+#
 # 30 is long enough for a congested intercontinental link to answer, and short
 # enough that a wedged one reports while you are still looking at it.
 timeout_secs = 30
