@@ -288,8 +288,7 @@ fn run_headless_sync(
 
     // `--yes` means nobody reviewed this, which is the distinction the log
     // exists to record.
-    if let Err(e) = audit::append(
-        &audit::Entry::from_report(
+    let entry = audit::Entry::from_report(
         chrono::Utc::now(),
         profile.mode.label(),
         "native",
@@ -302,8 +301,9 @@ fn run_headless_sync(
     // override can be made. Written anyway so that there is one way of
     // building this entry rather than two, the second of which would be the
     // one that silently stopped recording them.
-    .overriding(plan.overrides()),
-    ) {
+    .overriding(plan.overrides());
+
+    if let Err(e) = audit::append(&entry) {
         eprintln!("the audit log could not be written: {e}");
     }
 
